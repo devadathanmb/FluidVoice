@@ -15,34 +15,60 @@ permissions:
 jobs:
   build:
     name: Build tested ARM64 DMG
-    runs-on: macos-26
+    # Matches the Xcode major that upstream releases with; macos-26 stops at Xcode 26.
+    runs-on: xcode-27
     timeout-minutes: 60
+    env:
+      FLUID_DMG_DERIVED_DATA: ${{ github.workspace }}/build/dmg-derived-data
 
     steps:
       - name: Checkout selected revision
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
 
-      - name: Show Xcode version
-        run: xcodebuild -version
+      # Pinned to the Xcode used locally, so a local scripts/build-dmg.sh run predicts this one.
+      - name: Select Xcode from .xcode-version
+        id: xcode
+        run: |
+          xcode_app="/Applications/Xcode_$(cat .xcode-version).app"
+          if [ ! -d "$xcode_app" ]; then
+            echo "::error::$xcode_app is not on this image; update .xcode-version. Installed: $(ls -d /Applications/Xcode_*.app | tr '\n' ' ')"
+            exit 1
+          fi
+          echo "DEVELOPER_DIR=$xcode_app/Contents/Developer" >> "$GITHUB_ENV"
+          export DEVELOPER_DIR="$xcode_app/Contents/Developer"
+          xcodebuild -version
+          echo "build=$(xcodebuild -version | awk '/Build version/ { print $3 }')" >> "$GITHUB_OUTPUT"
 
       # Xcode ships the Metal compiler as a separate component; the app compiles .metal shaders.
-      - name: Install Metal Toolchain
+      - name: Install Metal Toolchain if missing
         run: |
+          if xcrun metal --version; then exit 0; fi
           xcodebuild -downloadComponent MetalToolchain
-          xcrun metal --version
+          # The download can finish before macOS registers the toolchain.
+          for _ in {1..24}; do
+            if xcrun --no-cache metal --version; then exit 0; fi
+            sleep 5
+          done
+          exit 1
 
-      - name: Cache Swift package checkouts
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # GitHub evicts caches unused for 7 days, so this mostly speeds up reruns.
+      - name: Restore package and compilation caches
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ runner.temp }}/DerivedData/SourcePackages
-          key: spm-${{ runner.os }}-${{ hashFiles('Fluid.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
+          path: |
+            build/dmg-derived-data/SourcePackages
+            build/dmg-derived-data/CompilationCache.noindex
+          key: dmg-${{ steps.xcode.outputs.build }}-${{ hashFiles('Fluid.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            dmg-${{ steps.xcode.outputs.build }}-${{ hashFiles('Fluid.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}-
+            dmg-${{ steps.xcode.outputs.build }}-
 
       - name: Resolve Swift package dependencies
         run: |
           xcodebuild -resolvePackageDependencies \
             -project Fluid.xcodeproj \
             -scheme Fluid \
-            -derivedDataPath "$RUNNER_TEMP/DerivedData"
+            -derivedDataPath "$FLUID_DMG_DERIVED_DATA"
 
       # Tests/ci-skipped-tests.txt holds the hosted exclusions, including the
       # nondeterministic Tiny Whisper E2E. Those tests stay runnable locally.
@@ -57,42 +83,17 @@ jobs:
             -project Fluid.xcodeproj \
             -scheme Fluid \
             -destination 'platform=macOS,arch=arm64' \
-            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            -derivedDataPath "$FLUID_DMG_DERIVED_DATA" \
             -disableAutomaticPackageResolution \
             "${skip_args[@]}" \
+            COMPILATION_CACHE_ENABLE_CACHING=YES \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO
 
-      - name: Build release app
-        run: |
-          xcodebuild build \
-            -project Fluid.xcodeproj \
-            -scheme Fluid \
-            -configuration Release \
-            -destination 'platform=macOS,arch=arm64' \
-            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
-            -disableAutomaticPackageResolution \
-            CODE_SIGN_IDENTITY="" \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGNING_ALLOWED=NO
-
-      - name: Create DMG
-        run: |
-          APP_PATH="$RUNNER_TEMP/DerivedData/Build/Products/Release/FluidVoice.app"
-          STAGING_DIR="$RUNNER_TEMP/dmg-root"
-          DMG_PATH="$RUNNER_TEMP/FluidVoice-freedom-arm64.dmg"
-
-          test -d "$APP_PATH"
-          mkdir -p "$STAGING_DIR"
-          ditto "$APP_PATH" "$STAGING_DIR/FluidVoice.app"
-          ln -s /Applications "$STAGING_DIR/Applications"
-          hdiutil create \
-            -volname "FluidVoice" \
-            -srcfolder "$STAGING_DIR" \
-            -format UDZO \
-            -ov \
-            "$DMG_PATH"
+      - name: Build release DMG
+        id: build
+        run: scripts/build-dmg.sh "$RUNNER_TEMP/FluidVoice-freedom-arm64.dmg"
 
       - name: Upload DMG
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -101,3 +102,13 @@ jobs:
           path: ${{ runner.temp }}/FluidVoice-freedom-arm64.dmg
           if-no-files-found: error
           retention-days: 30
+
+      # Saved after failures too, so a rerun with a fix does not start cold.
+      - name: Save package and compilation caches
+        if: ${{ always() && steps.build.outcome != 'skipped' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            build/dmg-derived-data/SourcePackages
+            build/dmg-derived-data/CompilationCache.noindex
+          key: dmg-${{ steps.xcode.outputs.build }}-${{ hashFiles('Fluid.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}-${{ github.run_id }}-${{ github.run_attempt }}

@@ -56,7 +56,8 @@
 - Never commit personal signing-team changes. Build and test unsigned with `CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO`.
 - Run `scripts/format-and-lint.sh` for Swift changes. It formats the changed Swift files under `Sources/`, then runs strict SwiftLint over the tree.
 - MLX needs Xcode's Metal Toolchain: `xcodebuild -downloadComponent MetalToolchain`.
-- Run tests locally before dispatching a DMG build; the DMG workflow skips them unless `run_tests` is ticked.
+- Before dispatching a DMG build, run the tests and `scripts/build-dmg.sh` locally; the DMG workflow skips tests unless `run_tests` is ticked. The workflow runs the same script, which also leaves the finished DMG in `build/`, so dispatch only when a hosted artifact is needed.
+- `.xcode-version` pins the Xcode for the DMG workflow. Keep it equal to the local Xcode and to a version on the workflow's runner image. When merging a release, compare `runs-on` and the Xcode setup in upstream's `build.yml` (`git show <tag>:.github/workflows/build.yml`) before deleting it; v1.6.16 needed Xcode 27 for its Metal shaders.
 - `scripts/format-and-lint.sh` and `Tests/run_ci_checks.sh` format only Swift files changed since the remote-tracking branch, i.e. unpushed and uncommitted work (`scripts/changed-swift-files.sh`; set `FORMAT_BASE`, e.g. a release tag, to widen it). Upstream code is not SwiftFormat-clean; never reformat files the fork does not change. `.swiftformat` disables rules newer than the codebase's formatting baseline.
 - Run tests with `xcodebuild test -project Fluid.xcodeproj -scheme Fluid -destination 'platform=macOS' CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO`, or `Tests/run_ci_checks.sh` for the full unsigned gate.
 - Keep the Tiny Whisper E2E test for local validation. CI may skip it because its output is nondeterministic on hosted macOS.
