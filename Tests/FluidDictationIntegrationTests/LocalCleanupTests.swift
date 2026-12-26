@@ -47,24 +47,36 @@ final class LocalCleanupPromptTests: XCTestCase {
         let vocabulary = LocalCleanupPrompt.vocabulary(from: entries)
         XCTAssertEqual(vocabulary.map(\.term), ["Tailscale", "BullMQ"])
 
-        let system = LocalCleanupPrompt.system(vocabulary: vocabulary)
+        let system = LocalCleanupPrompt.system(vocabulary: vocabulary, profile: .formal)
         XCTAssertTrue(system.hasPrefix(LocalCleanupPrompt.systemPrompt))
         XCTAssertTrue(system.hasSuffix(
             "\n\nVocabulary (use these spellings when a word sounds like one):\n"
                 + "Tailscale (heard as: tail scale), BullMQ (heard as: bull mq, bool mq)"
         ))
-        XCTAssertEqual(LocalCleanupPrompt.system(vocabulary: []), LocalCleanupPrompt.systemPrompt)
+        XCTAssertEqual(LocalCleanupPrompt.system(vocabulary: [], profile: .formal), LocalCleanupPrompt.systemPrompt)
+        XCTAssertEqual(LocalCleanupPrompt.system(vocabulary: [], profile: .balanced), LocalCleanupPrompt.balancedSystemPrompt)
     }
 
-    /// The model was trained on this exact prompt; any drift degrades it silently.
-    func testSystemPromptMatchesTrainingPromptExactly() {
-        let digest = SHA256.hash(data: Data(LocalCleanupPrompt.systemPrompt.utf8))
-        let hex = digest.map { String(format: "%02x", $0) }.joined()
-        XCTAssertEqual(hex, "a5367cc4a61c000fae37f9c7c572412080d101cc02262f08a7289b81fe162d74")
+    /// Each model was trained on its exact prompt; any drift degrades it silently.
+    func testSystemPromptsMatchTrainingPromptsExactly() {
+        func hex(_ text: String) -> String {
+            SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
+        }
+        XCTAssertEqual(
+            hex(LocalCleanupPrompt.Profile.formal.systemPrompt),
+            "a5367cc4a61c000fae37f9c7c572412080d101cc02262f08a7289b81fe162d74"
+        )
+        XCTAssertEqual(
+            hex(LocalCleanupPrompt.Profile.balanced.systemPrompt),
+            "643da0cb779d58c0910338ee81940a7338fc91be51efac7e3fe77197dfe1343f"
+        )
+        XCTAssertEqual(LocalCleanupModelCatalog.fluid12Splash.prompt, .balanced)
+        XCTAssertEqual(LocalCleanupModelCatalog.fluid11Splash.prompt, .formal)
+        XCTAssertEqual(LocalCleanupModelCatalog.fluid1Mini.prompt, .formal)
     }
 
     func testMessagesSendBareTranscript() {
-        let messages = LocalCleanupPrompt.messages(transcript: "hello", vocabulary: [])
+        let messages = LocalCleanupPrompt.messages(transcript: "hello", vocabulary: [], profile: .balanced)
         XCTAssertEqual(messages.map { $0["role"] as? String }, ["system", "user"])
         XCTAssertEqual(messages.last?["content"] as? String, "hello")
     }
@@ -180,11 +192,48 @@ final class LocalCleanupLookupTableDecoderTests: XCTestCase {
     }
 
     func testSplashIsReadFromFluidVoiceAppWithEveryFilePinned() {
-        let splash = LocalCleanupModelCatalog.fluid11Splash
-        guard case .fluidVoiceApp = splash.source else { return XCTFail("Splash must come from FluidVoice.app") }
-        XCTAssertNil(splash.remoteURL(for: splash.files[0]), "the fork never downloads Splash itself")
-        XCTAssertTrue(splash.files.allSatisfy { $0.sha256?.count == 64 })
-        XCTAssertEqual(splash.conversion, .decodeLookupTables)
+        for splash in [LocalCleanupModelCatalog.fluid12Splash, LocalCleanupModelCatalog.fluid11Splash] {
+            guard case .fluidVoiceApp = splash.source else { return XCTFail("Splash must come from FluidVoice.app") }
+            XCTAssertNil(splash.remoteURL(for: splash.files[0]), "the fork never downloads Splash itself")
+            XCTAssertTrue(splash.files.allSatisfy { $0.sha256?.count == 64 })
+        }
+        XCTAssertEqual(LocalCleanupModelCatalog.fluid11Splash.conversion, .decodeLookupTables)
+        XCTAssertEqual(LocalCleanupModelCatalog.fluid12Splash.conversion, .removeDrafter)
+    }
+
+    func testRemoveDrafterRenamesWeightsAndPerLayerQuantization() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("fv-drafter-\(UUID().uuidString)")
+        let source = root.appendingPathComponent("in")
+        let destination = root.appendingPathComponent("out")
+        for directory in [source, destination] {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
+        defer { try? FileManager.default.removeItem(at: root) }
+        try save(
+            arrays: [
+                "model.language_model.layers.0.mlp.up_proj.weight": MLXArray([Float(1), 2]),
+                "model.language_model.dflash.fc.weight": MLXArray([Float(3)]),
+            ],
+            url: source.appendingPathComponent("model.safetensors")
+        )
+        try Data(#"""
+        {"dflash_config":{},"quantization":{"bits":3,"group_size":64,
+        "model.language_model.layers.0.mlp.up_proj":{"bits":4,"group_size":64},
+        "model.language_model.dflash.fc":{"bits":4,"group_size":64}}}
+        """#.utf8).write(to: source.appendingPathComponent("config.json"))
+
+        try LocalCleanupModelStore.removeDrafter(from: source, to: destination)
+
+        let weights = try loadArrays(url: destination.appendingPathComponent("model.safetensors"))
+        XCTAssertEqual(Array(weights.keys), ["language_model.model.layers.0.mlp.up_proj.weight"])
+        let data = try Data(contentsOf: destination.appendingPathComponent("config.json"))
+        let config = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertNil(config["dflash_config"])
+        for key in ["quantization", "quantization_config"] {
+            let block = try XCTUnwrap(config[key] as? [String: Any])
+            XCTAssertEqual(Set(block.keys), ["bits", "group_size", "language_model.model.layers.0.mlp.up_proj"])
+            XCTAssertEqual(block["bits"] as? Int, 3)
+        }
     }
 }
 
@@ -300,7 +349,8 @@ final class LocalCleanupRuntimeE2ETests: XCTestCase {
             source: base.source,
             revision: base.revision,
             files: files,
-            conversion: .none
+            conversion: .none,
+            prompt: base.prompt
         )
     }
 

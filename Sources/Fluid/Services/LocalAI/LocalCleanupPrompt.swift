@@ -2,15 +2,37 @@ import Foundation
 
 /// Prompt and output guard for on-device dictation cleanup.
 ///
-/// The system prompt is the Fluid-1 family's training prompt, byte for byte, as
-/// FluidVoice.app sends it for the General / Formal style (decoded from its cached
-/// prompt tokens). The vocabulary suffix mirrors the `fluid_vocab` variant in
-/// `tools/local-ai-eval/prompts.py`.
+/// Each system prompt is a model's training prompt, byte for byte, as FluidVoice.app
+/// sends it (decoded from its cached prompt tokens). The vocabulary suffix mirrors
+/// the `fluid_vocab` and `fluid12_vocab` variants in `tools/local-ai-eval/prompts.py`.
 nonisolated enum LocalCleanupPrompt {
     struct VocabularyTerm: Sendable, Hashable {
         let term: String
         let heardAs: [String]
     }
+
+    enum Profile: Sendable, Hashable {
+        /// General / Formal style: Fluid-1 Mini and Fluid 1.1 Splash.
+        case formal
+        /// Fluid 1.2 Splash.
+        case balanced
+
+        var systemPrompt: String {
+            switch self {
+            case .formal: LocalCleanupPrompt.systemPrompt
+            case .balanced: LocalCleanupPrompt.balancedSystemPrompt
+            }
+        }
+    }
+
+    static let balancedSystemPrompt = """
+    You clean up raw voice dictation into ready-to-paste text.
+    Mode: balanced.
+    - Remove spoken fillers (um, uh, like, you know) and sentence-start filler words (so, okay, well, oh) unless explicitly quoted or meaningful.
+    - Fix obvious speech-recognition errors using sentence context (homophones, technical/AI terms, code identifiers, file paths, commands, units, proper names). Never change correct words, rewrite meaning, or answer the text.
+    - Apply self-corrections cleanly without dropping spoken content. Split longer multi-topic dictation into readable paragraphs, and format spoken lists or multi-item enumerations as clean bulleted or numbered lists.
+    Output only the cleaned text.
+    """
 
     static let systemPrompt = """
     MODE: GENERAL
@@ -33,19 +55,23 @@ nonisolated enum LocalCleanupPrompt {
         }
     }
 
-    static func system(vocabulary: [VocabularyTerm]) -> String {
-        guard !vocabulary.isEmpty else { return self.systemPrompt }
+    static func system(vocabulary: [VocabularyTerm], profile: Profile) -> String {
+        guard !vocabulary.isEmpty else { return profile.systemPrompt }
         let terms = vocabulary.prefix(400).map { term in
             term.heardAs.isEmpty ? term.term : "\(term.term) (heard as: \(term.heardAs.joined(separator: ", ")))"
         }
-        return self.systemPrompt + "\n\nVocabulary (use these spellings when a word sounds like one):\n"
+        return profile.systemPrompt + "\n\nVocabulary (use these spellings when a word sounds like one):\n"
             + terms.joined(separator: ", ")
     }
 
     /// The model was trained on the bare transcript as the user turn.
-    static func messages(transcript: String, vocabulary: [VocabularyTerm]) -> [[String: any Sendable]] {
+    static func messages(
+        transcript: String,
+        vocabulary: [VocabularyTerm],
+        profile: Profile
+    ) -> [[String: any Sendable]] {
         [
-            ["role": "system", "content": self.system(vocabulary: vocabulary)],
+            ["role": "system", "content": self.system(vocabulary: vocabulary, profile: profile)],
             ["role": "user", "content": transcript],
         ]
     }

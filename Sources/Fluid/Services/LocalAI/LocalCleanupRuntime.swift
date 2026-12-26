@@ -23,7 +23,7 @@ actor LocalCleanupRuntime {
     }
 
     private struct PrefixCache {
-        /// The prefix depends only on the vocabulary; the instructions are constant.
+        /// The prefix depends only on the vocabulary; a loaded model's instructions are constant.
         let vocabulary: [LocalCleanupPrompt.VocabularyTerm]
         let tokens: [Int]
         let cache: [KVCache]
@@ -32,6 +32,7 @@ actor LocalCleanupRuntime {
     /// Built by a detached load task and handed to the actor once; never shared after.
     private struct LoadedModel: @unchecked Sendable {
         let id: String
+        let prompt: LocalCleanupPrompt.Profile
         let context: ModelContext
         let stopTokenIDs: Set<Int>
     }
@@ -88,7 +89,7 @@ actor LocalCleanupRuntime {
             id: model.id,
             generation: self.generation,
             task: Task.detached(priority: .userInitiated) {
-                try await Self.loadModel(id: model.id, from: directory)
+                try await Self.loadModel(model, from: directory)
             }
         )
         self.pendingLoad = pending
@@ -109,9 +110,9 @@ actor LocalCleanupRuntime {
     /// first dictation, which otherwise pays over a second of Metal warmup.
     func prewarm(vocabulary: [LocalCleanupPrompt.VocabularyTerm]) throws {
         guard let loaded else { return }
-        let prefix = try self.prefixCache(loaded.context, vocabulary: vocabulary)
+        let prefix = try self.prefixCache(loaded, vocabulary: vocabulary)
         guard !self.isDecodeWarm else { return }
-        let tokens = try self.cleanupTokens(loaded.context, transcript: "ok", vocabulary: vocabulary)
+        let tokens = try self.cleanupTokens(loaded, transcript: "ok", vocabulary: vocabulary)
         _ = try self.generate(loaded, tokens: tokens, prefix: prefix, maxTokens: 2, onText: nil)
     }
 
@@ -123,8 +124,8 @@ actor LocalCleanupRuntime {
         onText: (@Sendable (String) -> Void)?
     ) throws -> Result {
         guard let loaded else { throw LocalCleanupError.modelNotInstalled("none loaded") }
-        let prefix = try self.prefixCache(loaded.context, vocabulary: vocabulary)
-        let tokens = try self.cleanupTokens(loaded.context, transcript: transcript, vocabulary: vocabulary)
+        let prefix = try self.prefixCache(loaded, vocabulary: vocabulary)
+        let tokens = try self.cleanupTokens(loaded, transcript: transcript, vocabulary: vocabulary)
         // Anything far longer than the transcript fails the output guard anyway, so
         // stop an answer or runaway early instead of generating the whole budget.
         let transcriptTokens = loaded.context.tokenizer.encode(text: transcript, addSpecialTokens: false).count
@@ -174,7 +175,7 @@ actor LocalCleanupRuntime {
         self.pendingLoad = nil
     }
 
-    private static func loadModel(id: String, from directory: URL) async throws -> LoadedModel {
+    private static func loadModel(_ model: LocalCleanupModel, from directory: URL) async throws -> LoadedModel {
         let context = try await MLXLMCommon.loadModel(from: directory, using: TransformersTokenizerLoader())
         var stops = Set<Int>()
         for token in ["<|im_end|>", "<|endoftext|>", "<end_of_turn>"] {
@@ -186,7 +187,7 @@ actor LocalCleanupRuntime {
             stops.insert(eos)
         }
         stops.formUnion(context.configuration.eosTokenIds)
-        return LoadedModel(id: id, context: context, stopTokenIDs: stops)
+        return LoadedModel(id: model.id, prompt: model.prompt, context: context, stopTokenIDs: stops)
     }
 
     private func render(_ context: ModelContext, _ messages: [[String: any Sendable]]) throws -> [Int] {
@@ -198,26 +199,29 @@ actor LocalCleanupRuntime {
     }
 
     private func cleanupTokens(
-        _ context: ModelContext,
+        _ loaded: LoadedModel,
         transcript: String,
         vocabulary: [LocalCleanupPrompt.VocabularyTerm]
     ) throws -> [Int] {
-        try self.render(context, LocalCleanupPrompt.messages(transcript: transcript, vocabulary: vocabulary))
+        try self.render(
+            loaded.context,
+            LocalCleanupPrompt.messages(transcript: transcript, vocabulary: vocabulary, profile: loaded.prompt)
+        )
     }
 
     /// The prefix is whatever two renders with different transcripts share,
     /// minus one token so a boundary merge can never land inside the cache.
     /// Rebuilt only when the vocabulary changes.
     private func prefixCache(
-        _ context: ModelContext,
+        _ loaded: LoadedModel,
         vocabulary: [LocalCleanupPrompt.VocabularyTerm]
     ) throws -> PrefixCache? {
         if let prefix, prefix.vocabulary == vocabulary {
             return prefix
         }
         self.prefix = nil
-        let a = try self.cleanupTokens(context, transcript: "AAAA", vocabulary: vocabulary)
-        let b = try self.cleanupTokens(context, transcript: "BBBB", vocabulary: vocabulary)
+        let a = try self.cleanupTokens(loaded, transcript: "AAAA", vocabulary: vocabulary)
+        let b = try self.cleanupTokens(loaded, transcript: "BBBB", vocabulary: vocabulary)
         var shared = 0
         while shared < min(a.count, b.count), a[shared] == b[shared] {
             shared += 1
@@ -225,14 +229,14 @@ actor LocalCleanupRuntime {
         let tokens = Array(a.prefix(max(0, shared - 1)))
         guard tokens.count >= 16 else { return nil }
 
-        let cache = try context.model.newCache(parameters: nil)
+        let cache = try loaded.context.model.newCache(parameters: nil)
         var start = 0
         while start < tokens.count {
             // Escape or a timeout must not leave the GPU busy with a prefill nobody awaits.
             try Task.checkCancellation()
             let end = min(start + Self.prefillChunkSize, tokens.count)
             let chunk = MLXArray(tokens[start..<end].map(Int32.init)).reshaped(1, end - start)
-            _ = context.model(chunk, cache: cache)
+            _ = loaded.context.model(chunk, cache: cache)
             eval(cache)
             start = end
         }

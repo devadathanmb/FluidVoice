@@ -64,7 +64,7 @@ nonisolated enum LocalCleanupModelStore {
         }
 
         switch model.conversion {
-        case .none, .decodeLookupTables:
+        case .none, .decodeLookupTables, .removeDrafter:
             break
         case .splitFusedLinearAttention:
             try self.splitFusedLinearAttention(in: directory)
@@ -142,21 +142,25 @@ nonisolated enum LocalCleanupModelStore {
             try fileManager.copyItem(at: source.appendingPathComponent(name), to: destination)
         }
 
-        guard model.conversion == .decodeLookupTables else {
-            throw LocalCleanupError.unsupportedCheckpoint("FluidVoice.app checkpoints need lookup-table decoding")
+        switch model.conversion {
+        case .decodeLookupTables:
+            let base = completed
+            let quantization = try await LocalCleanupLookupTableDecoder.convert(
+                weights: source.appendingPathComponent("model.safetensors"),
+                to: directory.appendingPathComponent("model.safetensors")
+            ) { fraction in
+                await progress?(base + Int64(Double(weightsBytes) * fraction), expected)
+            }
+            try LocalCleanupLookupTableDecoder.writeConfig(
+                from: source.appendingPathComponent("config.json"),
+                to: directory.appendingPathComponent("config.json"),
+                quantization: quantization
+            )
+        case .removeDrafter:
+            try self.removeDrafter(from: source, to: directory)
+        case .none, .splitFusedLinearAttention:
+            throw LocalCleanupError.unsupportedCheckpoint("no FluidVoice.app import for this layout")
         }
-        let base = completed
-        let quantization = try await LocalCleanupLookupTableDecoder.convert(
-            weights: source.appendingPathComponent("model.safetensors"),
-            to: directory.appendingPathComponent("model.safetensors")
-        ) { fraction in
-            await progress?(base + Int64(Double(weightsBytes) * fraction), expected)
-        }
-        try LocalCleanupLookupTableDecoder.writeConfig(
-            from: source.appendingPathComponent("config.json"),
-            to: directory.appendingPathComponent("config.json"),
-            quantization: quantization
-        )
         await progress?(expected, expected)
     }
 
@@ -224,6 +228,54 @@ nonisolated enum LocalCleanupModelStore {
         let temporary = directory.appendingPathComponent("model.split.safetensors")
         try save(arrays: converted, metadata: ["format": "mlx"], url: temporary)
         _ = try FileManager.default.replaceItemAt(weightsURL, withItemAt: temporary)
+    }
+
+    // MARK: - Drafter removal
+
+    /// Copy an affine checkpoint without its speculative drafter, which the runtime
+    /// does not use, renaming `model.language_model.*` to `language_model.model.*`.
+    /// mlx-swift-lm renames weights itself but looks up per-layer quantization in
+    /// config.json by the final module path, so both must be renamed here. The raw
+    /// conv1d layout is kept: it tells the loader to shift the zero-centred norms.
+    static func removeDrafter(from source: URL, to directory: URL) throws {
+        let weights = try loadArrays(url: source.appendingPathComponent("model.safetensors"))
+        var kept: [String: MLXArray] = [:]
+        for (key, value) in weights where !self.isDrafter(key) {
+            kept[self.stockName(key)] = value
+        }
+        guard kept.keys.contains(where: { $0.hasPrefix("language_model.model.layers.") }) else {
+            throw LocalCleanupError.unsupportedCheckpoint("no language model layers")
+        }
+
+        let configData = try Data(contentsOf: source.appendingPathComponent("config.json"))
+        guard var config = try JSONSerialization.jsonObject(with: configData) as? [String: Any],
+              let quantization = config["quantization"] as? [String: Any]
+        else { throw LocalCleanupError.unsupportedCheckpoint("missing quantization config") }
+        var renamed: [String: Any] = [:]
+        for (key, value) in quantization where !self.isDrafter(key) {
+            renamed[self.stockName(key)] = value
+        }
+        config["quantization"] = renamed
+        config["quantization_config"] = renamed
+        config["dflash_config"] = nil
+
+        let temporary = directory.appendingPathComponent("model.converting.safetensors")
+        let destination = directory.appendingPathComponent("model.safetensors")
+        try? FileManager.default.removeItem(at: temporary)
+        try save(arrays: kept, metadata: ["format": "mlx"], url: temporary)
+        try? FileManager.default.removeItem(at: destination)
+        try FileManager.default.moveItem(at: temporary, to: destination)
+        try JSONSerialization.data(withJSONObject: config, options: [.prettyPrinted, .sortedKeys])
+            .write(to: directory.appendingPathComponent("config.json"), options: .atomic)
+    }
+
+    private static func isDrafter(_ key: String) -> Bool {
+        key.contains(".dflash.")
+    }
+
+    private static func stockName(_ key: String) -> String {
+        let raw = "model.language_model."
+        return key.hasPrefix(raw) ? "language_model.model." + key.dropFirst(raw.count) : key
     }
 
     // MARK: - Helpers

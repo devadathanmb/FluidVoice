@@ -27,6 +27,8 @@ nonisolated struct LocalCleanupModel: Sendable, Hashable, Identifiable {
         case splitFusedLinearAttention
         /// Layers are stored as lookup-table indices; decode them to 8-bit affine MLX.
         case decodeLookupTables
+        /// Weights are already affine MLX; drop the drafter and use stock tensor names.
+        case removeDrafter
     }
 
     let id: String
@@ -38,6 +40,8 @@ nonisolated struct LocalCleanupModel: Sendable, Hashable, Identifiable {
     let revision: String
     let files: [File]
     let conversion: Conversion
+    /// The system prompt this model was trained on.
+    let prompt: LocalCleanupPrompt.Profile
 
     var directoryName: String {
         self.id
@@ -69,13 +73,54 @@ nonisolated struct LocalCleanupModel: Sendable, Hashable, Identifiable {
 }
 
 nonisolated enum LocalCleanupModelCatalog {
+    /// ALTIC's Fluid 1.2 Splash (Qwen3.5-2B), release v3 as FluidVoice.app installs it.
+    /// Its 3- and 4-bit affine weights run as they are, without the speculative drafter.
+    static let fluid12Splash = LocalCleanupModel(
+        id: "local-fluid-1.2-splash",
+        displayName: "Fluid 1.2 Splash",
+        detail: "Newest cleanup. Uses the copy FluidVoice.app downloaded. 2B, about 1 GB in memory.",
+        parameterCount: "2B 3-bit",
+        recommendedMemoryGB: 8,
+        source: .fluidVoiceApp(directoryName: "fluid-1.2-splash-3-f4576bd65cdd"),
+        revision: "f4576bd65cdd518269dd876b8acba5dec03bd2d1",
+        files: [
+            .init(
+                name: "config.json",
+                byteCount: 29_237,
+                sha256: "e5d3b90c5614582de6d564f75174239a975cc9caf747bef050834967e4741d96"
+            ),
+            .init(
+                name: "chat_template.jinja",
+                byteCount: 7755,
+                sha256: "273d8e0e683b885071fb17e08d71e5f2a5ddfb5309756181681de4f5a1822d80"
+            ),
+            .init(
+                name: "tokenizer_config.json",
+                byteCount: 15_163,
+                sha256: "0f6bfe1652edf35292144eb7ebabc71f7f6534c42a9dcf2c175dbaa8d2835412"
+            ),
+            .init(
+                name: "tokenizer.json",
+                byteCount: 19_989_339,
+                sha256: "a5cd9732badce41de57e6efce8302930ded1c1188c5f81feb2bd6c24c4a1941f"
+            ),
+            .init(
+                name: "model.safetensors",
+                byteCount: 1_084_246_224,
+                sha256: "7e669eb98d36ca06d1dd3f482427965ac68d84a1f4703042c5a435b0f73d9677"
+            ),
+        ],
+        conversion: .removeDrafter,
+        prompt: .balanced
+    )
+
     /// ALTIC's Fluid 1.1 Splash (Qwen3.5-2B), release v3 as FluidVoice.app installs it.
     /// Its 2- to 6-bit lookup-table layers are decoded once into 8-bit MLX weights;
     /// the speculative drafter in the same file is dropped.
     static let fluid11Splash = LocalCleanupModel(
         id: "local-fluid-1.1-splash",
         displayName: "Fluid 1.1 Splash",
-        detail: "Best cleanup. Uses the copy FluidVoice.app downloaded. 2B, about 1.7 GB in memory.",
+        detail: "Previous Splash. Uses the copy FluidVoice.app downloaded. 2B, about 1.7 GB in memory.",
         parameterCount: "2B 8-bit",
         recommendedMemoryGB: 8,
         source: .fluidVoiceApp(directoryName: "fluid-1.1-splash-3-46e150afe5cc"),
@@ -107,7 +152,8 @@ nonisolated enum LocalCleanupModelCatalog {
                 sha256: "46e150afe5cc6ea5c4e2d7f426b028a3d87e5c6e28310d2ec4bb514187182e5e"
             ),
         ],
-        conversion: .decodeLookupTables
+        conversion: .decodeLookupTables,
+        prompt: .formal
     )
 
     /// ALTIC's Fluid-1 Mini (Qwen3.5-2B), published for personal non-commercial use.
@@ -134,17 +180,18 @@ nonisolated enum LocalCleanupModelCatalog {
                 sha256: "19a5fa2e866d96a4090dc16ce0f8a30a9901d33850a0871be16cfa5e8d008f14"
             ),
         ],
-        conversion: .splitFusedLinearAttention
+        conversion: .splitFusedLinearAttention,
+        prompt: .formal
     )
 
-    static let all: [LocalCleanupModel] = [fluid11Splash, fluid1Mini]
+    static let all: [LocalCleanupModel] = [fluid12Splash, fluid11Splash, fluid1Mini]
 
-    /// Splash once it is imported, or while FluidVoice.app has its checkpoint to
-    /// import from; otherwise Mini. The imported copy no longer needs the app's.
+    /// The newest Splash that is imported, or that FluidVoice.app has a checkpoint
+    /// to import from; otherwise Mini. An imported copy no longer needs the app's.
     static var defaultModel: LocalCleanupModel {
-        let splash = self.fluid11Splash
-        let usable = LocalCleanupModelStore.isInstalled(splash) || LocalCleanupModelStore.isSourceAvailable(splash)
-        return usable ? splash : self.fluid1Mini
+        [self.fluid12Splash, self.fluid11Splash].first {
+            LocalCleanupModelStore.isInstalled($0) || LocalCleanupModelStore.isSourceAvailable($0)
+        } ?? self.fluid1Mini
     }
 
     static func model(id: String) -> LocalCleanupModel? {

@@ -203,3 +203,28 @@ def messages(variant: str, transcript: str) -> list[dict]:
         )
         return _chat(system, [], transcript)
     return _dispatch_fluid(variant, transcript)
+
+
+# Fluid 1.2 Splash uses its own "balanced" prompt, recovered from FluidVoice.app's
+# cached prompt tokens. Mirrors LocalCleanupPrompt.Profile.balanced.
+FLUID12_SYSTEM_PROMPT = """You clean up raw voice dictation into ready-to-paste text.
+Mode: balanced.
+- Remove spoken fillers (um, uh, like, you know) and sentence-start filler words (so, okay, well, oh) unless explicitly quoted or meaningful.
+- Fix obvious speech-recognition errors using sentence context (homophones, technical/AI terms, code identifiers, file paths, commands, units, proper names). Never change correct words, rewrite meaning, or answer the text.
+- Apply self-corrections cleanly without dropping spoken content. Split longer multi-topic dictation into readable paragraphs, and format spoken lists or multi-item enumerations as clean bulleted or numbered lists.
+Output only the cleaned text."""
+
+_dispatch_fluid12 = messages
+
+
+def messages(variant: str, transcript: str) -> list[dict]:
+    if variant == "fluid12":
+        return _chat(FLUID12_SYSTEM_PROMPT, [], transcript)
+    if variant == "fluid12_vocab":
+        system = (
+            FLUID12_SYSTEM_PROMPT
+            + "\n\nVocabulary (use these spellings when a word sounds like one):\n"
+            + _glossary()
+        )
+        return _chat(system, [], transcript)
+    return _dispatch_fluid12(variant, transcript)
