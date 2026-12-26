@@ -8,7 +8,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 dmg_path="${1:-build/FluidVoice-freedom-arm64.dmg}"
-derived_data="${FLUID_DMG_DERIVED_DATA:-$PWD/build/dmg-derived-data}"
+# DerivedData is excluded from SwiftLint, which would otherwise scan package checkouts.
+derived_data="${FLUID_DMG_DERIVED_DATA:-$PWD/DerivedData/dmg}"
 
 wanted_xcode="$(cat .xcode-version)"
 actual_xcode="$(xcodebuild -version | awk 'NR == 1 { print $2 }')"
