@@ -5,16 +5,15 @@ import SwiftUI
 
 /// Presentation only: preserve the user's selected model and the language catalog's order.
 enum OnboardingModelRecommendation {
-    static func defaultRoutes(forLanguageID languageID: String, from availableRoutes: [VoiceEngineLanguageRoute]) -> [VoiceEngineLanguageRoute] {
+    static func defaultRoutes(forLanguageID languageID: String, from availableRoutes: [VoiceEngineLanguageRoute], memoryBytes: UInt64) -> [VoiceEngineLanguageRoute] {
         guard let first = availableRoutes.first else { return [] }
-        guard languageID == "en" else { return [first] }
-        if let english = availableRoutes.first(where: { $0.model == .parakeetTDTv2 }),
-           let mini = availableRoutes.first(where: { $0.model == .fluidParakeetMini })
-        {
-            return [english, mini]
+        if let model = DashboardModelRecommendationPolicy.speechModel(
+            memoryBytes: memoryBytes, language: languageID, available: availableRoutes.map(\.model)
+        ), let route = availableRoutes.first(where: { $0.model == model }) {
+            return [route]
         }
-        // Mini has the same architecture gate and a newer OS gate. Keep the
-        // established cards when either preferred model is unavailable.
+        guard languageID == "en" else { return [first] }
+        // Keep the established fallbacks when the current model is unavailable.
         var routes = [first]
         if let builtIn = availableRoutes.first(where: { $0.model == .appleSpeech || $0.model == .appleSpeechAnalyzer }),
            builtIn.id != first.id
@@ -27,7 +26,9 @@ enum OnboardingModelRecommendation {
 
 struct WelcomeView: View {
     @EnvironmentObject var appServices: AppServices
+    @ObservedObject var meetingHistory: MeetingHistorySnapshot
     @Binding var selectedSidebarItem: SidebarItem?
+    @Binding var requestedMeetingRoute: MeetingRoute?
     let accessibilityEnabled: Bool
     let openAccessibilitySettings: () -> Void
     let openFluidIntelligenceDemo: () -> Void
@@ -36,7 +37,9 @@ struct WelcomeView: View {
     var body: some View {
         DashboardView(
             asr: self.appServices.asr,
+            meetingHistory: self.meetingHistory,
             selectedSidebarItem: self.$selectedSidebarItem,
+            requestedMeetingRoute: self.$requestedMeetingRoute,
             accessibilityEnabled: self.accessibilityEnabled,
             openAccessibilitySettings: self.openAccessibilitySettings,
             openFluidIntelligenceDemo: self.openFluidIntelligenceDemo,
@@ -62,6 +65,7 @@ struct OnboardingFlowView: View {
     @ObservedObject private var settings = SettingsStore.shared
     @ObservedObject private var installations = SpeechModelInstallationSnapshot.shared
     @StateObject private var aiSetup = OnboardingAISetupController.live
+    @State private var recommendationMemoryBytes: UInt64 = 0
 
     @Binding var currentStep: Int
     let accessibilityEnabled: Bool
@@ -81,8 +85,6 @@ struct OnboardingFlowView: View {
     @State private var hoveredLanguageID: String?
     @State private var hoveredModelRouteID: String?
     @State private var hoveredModelInfoRouteID: String?
-    @State private var hoveredModelActionButtonID: String?
-    @State private var hoveredPermissionButtonID: String?
     @State private var onboardingInputDevices: [AudioDevice.Device] = []
     @State private var selectedOnboardingInputUID = ""
     @State private var previewedOnboardingInputUID: String?
@@ -92,7 +94,6 @@ struct OnboardingFlowView: View {
     @State private var microphonePreviewGeneration: UInt64 = 0
     @State private var onboardingMicrophoneRefreshGeneration: UInt64 = 0
     @State private var isOnboardingFlowVisible = false
-    @State private var hoveredFooterButton: OnboardingFooterButton?
     @State private var isShowingAllLanguages = false
     @State private var otherModelsPage = 0
     @State private var isShowingOtherModelRoutes = false
@@ -110,25 +111,6 @@ struct OnboardingFlowView: View {
         case back
         case skip
         case next
-    }
-
-    private enum OnboardingPillButtonTone {
-        case primary
-        case secondary
-        case destructive
-        case update
-    }
-
-    private struct OnboardingPillButtonConfiguration {
-        let title: String
-        let systemImage: String?
-        let tone: OnboardingPillButtonTone
-        let width: CGFloat?
-        let height: CGFloat
-        let fontSize: CGFloat
-        let iconSize: CGFloat
-        let isHovered: Bool
-        let isEnabled: Bool
     }
 
     private enum Step: Int, CaseIterable {
@@ -222,17 +204,16 @@ struct OnboardingFlowView: View {
             return selectedRoute
         }
 
-        if let selectedRoute = self.selectedLanguageRoutes.first(where: { self.isRouteSelectedInSettings($0) }) {
-            return selectedRoute
-        }
-
-        return self.selectedLanguageRoutes.first
+        // A saved model is adopted once, by syncOnboardingSelectionFromSettings. Otherwise, until the user taps a card,
+        // the choice is the featured recommendation; a model this flow applied for an earlier language is not a choice.
+        return self.defaultDisplayedModelRoutes.first
     }
 
     private var defaultDisplayedModelRoutes: [VoiceEngineLanguageRoute] {
         OnboardingModelRecommendation.defaultRoutes(
             forLanguageID: self.selectedOnboardingLanguage.id,
-            from: self.selectedLanguageRoutes
+            from: self.selectedLanguageRoutes,
+            memoryBytes: self.recommendationMemoryBytes
         )
     }
 
@@ -300,9 +281,8 @@ struct OnboardingFlowView: View {
         self.settings.onboardingPlaygroundValidated || self.settings.onboardingPlaygroundSkipped
     }
 
-    private var onboardingShortcutDisplay: String {
-        let display = self.settings.primaryDictationShortcutDisplayString.trimmingCharacters(in: .whitespacesAndNewlines)
-        return display.isEmpty ? "your shortcut" : display
+    private var onboardingShortcuts: [String] {
+        self.settings.primaryDictationShortcuts.map(\.displayString)
     }
 
     private var isRecordingAnyShortcut: Bool {
@@ -354,6 +334,11 @@ struct OnboardingFlowView: View {
         }
         .background {
             FluidOnboardingWindowTransparency()
+        }
+        .task {
+            let hardware = await PrivateAIMacHardware.current()
+            guard !Task.isCancelled else { return }
+            self.recommendationMemoryBytes = hardware.memoryBytes
         }
         .onAppear {
             self.installations.refresh()
@@ -470,8 +455,8 @@ struct OnboardingFlowView: View {
                     .foregroundStyle(self.theme.palette.accent)
             }
 
-            ProgressView(value: self.progressValue)
-                .tint(self.theme.palette.accent)
+            FluidProgressBar(fraction: self.progressValue)
+                .accessibilityLabel("Setup progress")
         }
         .padding(24)
     }
@@ -512,11 +497,8 @@ struct OnboardingFlowView: View {
                     }
                     HStack {
                         Spacer()
-                        FluidOnboardingLandingPrimaryButton(title: "Next") { self.goNext() }
-                            .frame(
-                                width: FluidOnboardingLandingPrimaryButton.size.width,
-                                height: FluidOnboardingLandingPrimaryButton.size.height
-                            )
+                        self.cinematicFooterButton(title: "Next", kind: .next, isEnabled: true) { self.goNext() }
+                            .keyboardShortcut(.defaultAction)
                     }
                     .padding(.horizontal, FluidOnboardingLayout.footerHorizontalInset)
                     .padding(.bottom, FluidOnboardingLayout.footerBottomInset)
@@ -627,7 +609,7 @@ struct OnboardingFlowView: View {
                                     .padding(.top, 18)
                             }
 
-                            Text("You can change this later in Voice Engine settings.")
+                            Text("You can change this later in Speech & AI.")
                                 .font(.fluidSystem(size: 12, weight: .medium))
                                 .foregroundStyle(Color.white.opacity(0.44))
                                 .padding(.top, 18)
@@ -664,29 +646,13 @@ struct OnboardingFlowView: View {
         let isSelected = self.selectedLanguageID == language.id
         let isHovered = self.hoveredLanguageID == language.id
         let shape = RoundedRectangle(cornerRadius: 13, style: .continuous)
-        let cardFillOpacity = isSelected
-            ? (isHovered ? 0.15 : 0.075)
-            : (isHovered ? 0.10 : 0.04)
-        let borderColor = isSelected
-            ? FluidOnboardingLandingColors.blue.opacity(isHovered ? 1 : 0.92)
-            : (isHovered ? FluidOnboardingLandingColors.blue.opacity(0.58) : Color.white.opacity(0.10))
-        let borderWidth: CGFloat = isSelected
-            ? (isHovered ? 1.8 : 1.4)
-            : (isHovered ? 1.2 : 1)
-        let shadowColor = isSelected
-            ? FluidOnboardingLandingColors.blue.opacity(isHovered ? 0.36 : 0.18)
-            : FluidOnboardingLandingColors.blue.opacity(isHovered ? 0.18 : 0)
-        let shadowRadius: CGFloat = isSelected
-            ? (isHovered ? 24 : 18)
-            : (isHovered ? 20 : 14)
-
         return Button {
             self.selectOnboardingLanguage(language)
         } label: {
             HStack(spacing: 10) {
                 Image(systemName: "globe")
                     .font(.fluidSystem(size: 17, weight: .semibold))
-                    .foregroundStyle(isSelected ? FluidOnboardingLandingColors.blue : Color.white.opacity(0.72))
+                    .foregroundStyle(isSelected ? self.theme.look.text : self.theme.look.secondaryText)
                     .frame(width: 22)
 
                 Text(language.popularDisplayName)
@@ -700,22 +666,16 @@ struct OnboardingFlowView: View {
                 if isSelected {
                     Image(systemName: "checkmark")
                         .font(.fluidSystem(size: 12, weight: .bold))
-                        .foregroundStyle(FluidOnboardingLandingColors.blue)
+                        .foregroundStyle(self.theme.look.text)
                 }
             }
             .padding(.horizontal, 15)
             .frame(width: 166, height: 58)
             .background(
                 shape
-                    .fill(Color.white.opacity(cardFillOpacity))
-                    .overlay(
-                        shape.stroke(
-                            borderColor,
-                            lineWidth: borderWidth
-                        )
-                    )
+                    .fill(FluidInteractionVisuals.fill(self.theme.palette, isSelected: isSelected, isHovered: isHovered))
+                    .overlay(shape.strokeBorder(isSelected ? self.theme.look.text.opacity(0.6) : self.theme.look.edge, lineWidth: 1))
             )
-            .shadow(color: shadowColor, radius: shadowRadius, x: 0, y: 0)
             .contentShape(shape)
         }
         .buttonStyle(.plain)
@@ -742,23 +702,13 @@ struct OnboardingFlowView: View {
         let isSelected = !self.selectedOnboardingLanguage.isPopular
         let isHovered = self.hoveredLanguageID == "other"
         let shape = RoundedRectangle(cornerRadius: 13, style: .continuous)
-        let fillOpacity = isSelected
-            ? (isHovered ? 0.15 : 0.075)
-            : (isHovered ? 0.10 : 0.04)
-        let borderColor = isSelected
-            ? FluidOnboardingLandingColors.blue.opacity(isHovered ? 1 : 0.92)
-            : (isHovered ? FluidOnboardingLandingColors.blue.opacity(0.58) : Color.white.opacity(self.isShowingAllLanguages ? 0.16 : 0.10))
-        let shadowColor = isSelected
-            ? FluidOnboardingLandingColors.blue.opacity(isHovered ? 0.36 : 0.18)
-            : FluidOnboardingLandingColors.blue.opacity(isHovered ? 0.18 : 0)
-
         return Button {
             self.toggleAllLanguagesPicker()
         } label: {
             HStack(spacing: 10) {
                 Image(systemName: "ellipsis")
                     .font(.fluidSystem(size: 18, weight: .bold))
-                    .foregroundStyle(isSelected ? FluidOnboardingLandingColors.blue : Color.white.opacity(self.isShowingAllLanguages ? 0.78 : 0.72))
+                    .foregroundStyle(isSelected ? self.theme.look.text : self.theme.look.secondaryText)
                     .frame(width: 22)
 
                 Text(isSelected ? self.selectedOnboardingLanguage.displayName : "Other")
@@ -777,15 +727,9 @@ struct OnboardingFlowView: View {
             .frame(width: 166, height: 58)
             .background(
                 shape
-                    .fill(Color.white.opacity(fillOpacity))
-                    .overlay(
-                        shape.stroke(
-                            borderColor,
-                            lineWidth: isSelected ? 1.4 : 1
-                        )
-                    )
+                    .fill(FluidInteractionVisuals.fill(self.theme.palette, isSelected: isSelected, isHovered: isHovered))
+                    .overlay(shape.strokeBorder(isSelected ? self.theme.look.text.opacity(0.6) : self.theme.look.edge, lineWidth: 1))
             )
-            .shadow(color: shadowColor, radius: isSelected ? (isHovered ? 24 : 18) : 20, x: 0, y: 0)
             .contentShape(shape)
         }
         .buttonStyle(.plain)
@@ -799,37 +743,12 @@ struct OnboardingFlowView: View {
 
     private var allLanguagesPicker: some View {
         VStack(spacing: 10) {
-            HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass")
-                    .font(.fluidSystem(size: 13, weight: .semibold))
-                    .foregroundStyle(Color.white.opacity(0.48))
-
-                TextField(
-                    "",
-                    text: self.$languageSearchText,
-                    prompt: Text("Search supported languages")
-                        .foregroundStyle(Color.white.opacity(0.42))
-                )
-                .textFieldStyle(.plain)
-                .font(.fluidSystem(size: 14, weight: .medium))
-                .foregroundStyle(.white)
-                .focused(self.$isLanguageSearchFocused)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .padding(.horizontal, 12)
-            .frame(width: 530, height: 38)
-            .contentShape(Rectangle())
-            .onTapGesture {
-                self.isLanguageSearchFocused = true
-            }
-            .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(Color.white.opacity(0.07))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .stroke(Color.white.opacity(0.10), lineWidth: 1)
-                    )
+            FluidSearchField(
+                text: self.$languageSearchText,
+                placeholder: "Search supported languages",
+                focus: self.$isLanguageSearchFocused
             )
+            .frame(width: 530)
 
             Menu("Choose a language") {
                 ForEach(self.searchedOnboardingLanguages) { language in
@@ -839,37 +758,6 @@ struct OnboardingFlowView: View {
             .fluidDropdownStyle()
             .frame(width: 530)
         }
-    }
-
-    private func languageSearchRow(for language: VoiceEngineLanguage) -> some View {
-        let isSelected = self.selectedLanguageID == language.id
-
-        return Button {
-            self.selectOnboardingLanguage(language)
-        } label: {
-            HStack(spacing: 10) {
-                Text(language.displayName)
-                    .font(.fluidSystem(size: 13, weight: .semibold))
-                    .foregroundStyle(.white)
-
-                Spacer()
-
-                if isSelected {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.fluidSystem(size: 13, weight: .bold))
-                        .foregroundStyle(FluidOnboardingLandingColors.blue)
-                }
-            }
-            .padding(.horizontal, 10)
-            .frame(height: 34)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(isSelected ? FluidOnboardingLandingColors.blue.opacity(0.14) : Color.white.opacity(0.045))
-            )
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .focusable(false)
     }
 
     private func cinematicFooter(
@@ -904,6 +792,8 @@ struct OnboardingFlowView: View {
                 }
             }
 
+            self.voiceModelContinueHint
+
             self.cinematicFooterButton(
                 title: continueTitle,
                 kind: .next,
@@ -923,37 +813,12 @@ struct OnboardingFlowView: View {
         isEnabled: Bool,
         action: @escaping () -> Void
     ) -> some View {
-        let isPrimary = kind == .next
-        let isHovered = self.hoveredFooterButton == kind && isEnabled
-
-        return self.onboardingPillButton(
-            configuration: OnboardingPillButtonConfiguration(
-                title: title,
-                systemImage: nil,
-                tone: isPrimary ? .primary : .secondary,
-                width: 132,
-                height: 48,
-                fontSize: 16,
-                iconSize: 14,
-                isHovered: isHovered,
-                isEnabled: isEnabled
-            ),
-            action: action
-        ) { isHovered in
-            self.setHoveredFooterButton(isHovered ? kind : nil)
+        Button(action: action) {
+            Text(title).frame(minWidth: 96)
         }
-        .accessibilityLabel(title)
-    }
-
-    private func setHoveredFooterButton(_ button: OnboardingFooterButton?) {
-        guard self.hoveredFooterButton != button else { return }
-        if self.reduceMotion {
-            self.hoveredFooterButton = button
-        } else {
-            withAnimation(.easeOut(duration: 0.14)) {
-                self.hoveredFooterButton = button
-            }
-        }
+        .fluidAction(kind == .next ? .primary : .secondary, size: .large)
+        .focusable(false)
+        .disabled(!isEnabled)
     }
 
     private func setHoveredLanguage(_ languageID: String?) {
@@ -985,7 +850,7 @@ struct OnboardingFlowView: View {
         withTransaction(transaction) {
             self.selectedLanguageID = language.id
             self.settings.onboardingSelectedLanguageID = language.id
-            self.selectedModelRouteID = VoiceEngineLanguageCatalog.routes(for: language).first?.id
+            self.selectedModelRouteID = nil
             self.isShowingOtherModelRoutes = false
             self.isLanguageSearchFocused = false
             if language.isPopular {
@@ -1002,28 +867,28 @@ struct OnboardingFlowView: View {
 
         let storedLanguageID = self.settings.onboardingSelectedLanguageID
         let storedLanguageRoutes = VoiceEngineLanguageCatalog.routes(forLanguageID: storedLanguageID)
-        let route = storedLanguageRoutes.first { route in
-            self.isRouteModelAndLanguageSettingsSelected(route)
-        } ?? storedLanguageRoutes.first ?? allRoutes.first { route in
-            self.isRouteModelAndLanguageSettingsSelected(route)
-        }
-
-        guard let route else {
-            if self.selectedModelRouteID == nil {
-                self.selectedModelRouteID = self.selectedLanguageRoutes.first?.id
-            }
+        let languageID: String
+        let routeID: String?
+        if let route = storedLanguageRoutes.first(where: { self.isRouteModelAndLanguageSettingsSelected($0) }) {
+            (languageID, routeID) = (route.language.id, route.id)
+        } else if !storedLanguageRoutes.isEmpty {
+            // No saved model fits this language, so the featured recommendation stays the choice.
+            (languageID, routeID) = (storedLanguageID, nil)
+        } else if let route = allRoutes.first(where: { self.isRouteModelAndLanguageSettingsSelected($0) }) {
+            (languageID, routeID) = (route.language.id, route.id)
+        } else {
             return
         }
 
-        guard self.selectedLanguageID != route.language.id || self.selectedModelRouteID != route.id else {
+        guard self.selectedLanguageID != languageID || self.selectedModelRouteID != routeID else {
             return
         }
 
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) {
-            self.selectedLanguageID = route.language.id
-            self.selectedModelRouteID = route.id
+            self.selectedLanguageID = languageID
+            self.selectedModelRouteID = routeID
             self.isShowingOtherModelRoutes = false
             self.languageSearchText = ""
             self.isLanguageSearchFocused = false
@@ -1120,22 +985,15 @@ struct OnboardingFlowView: View {
 
                             if self.isModelPreparationInProgress {
                                 Label("First-time setup can take a few minutes while your Mac prepares the model. Please keep FluidVoice open.", systemImage: "clock.arrow.circlepath")
-                                    .font(self.theme.typography.captionStrong)
-                                    .foregroundStyle(self.theme.palette.warning)
+                                    .fluidText(.label)
+                                    .foregroundStyle(self.theme.look.secondaryText)
                                     .labelStyle(.titleAndIcon)
                                     .lineLimit(1)
                                     .minimumScaleFactor(0.86)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5)
-                                    .background(
-                                        Capsule()
-                                            .fill(self.theme.palette.warning.opacity(0.10))
-                                            .overlay(Capsule().stroke(self.theme.palette.warning.opacity(0.24), lineWidth: 1))
-                                    )
                                     .padding(.top, 14)
                             }
 
-                            Text("You can switch models later in Voice Engine settings.")
+                            Text("You can switch models later in Speech & AI.")
                                 .font(.fluidSystem(size: 12, weight: .medium))
                                 .foregroundStyle(Color.white.opacity(0.44))
                                 .padding(.top, self.isModelPreparationInProgress ? 8 : 18)
@@ -1300,7 +1158,7 @@ struct OnboardingFlowView: View {
                                     set: { self.asr.finalText = $0 }
                                 ),
                                 language: self.selectedOnboardingLanguage,
-                                shortcutDisplay: self.onboardingShortcutDisplay,
+                                shortcuts: self.onboardingShortcuts,
                                 isReady: self.isPlaygroundReady,
                                 isRunning: self.asr.isRunning,
                                 isRecordingShortcut: self.isRecordingPrimaryShortcut,
@@ -1398,18 +1256,8 @@ struct OnboardingFlowView: View {
                 Image(systemName: self.isShowingOtherModelRoutes ? "chevron.up" : "chevron.down")
                     .font(.fluidSystem(size: 8, weight: .bold))
             }
-            .font(.fluidSystem(size: 11, weight: .semibold))
-            .foregroundStyle(Color.white.opacity(0.62))
-            .padding(.horizontal, 10)
-            .frame(height: 24)
-            .background(
-                Capsule()
-                    .fill(Color.white.opacity(0.025))
-                    .overlay(Capsule().stroke(Color.white.opacity(0.07), lineWidth: 1))
-            )
-            .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
+        .fluidAction()
         .focusable(false)
         .accessibilityLabel(self.isShowingOtherModelRoutes ? "Hide other models" : "Show other models")
     }
@@ -1577,7 +1425,7 @@ struct OnboardingFlowView: View {
 
             Spacer(minLength: 0)
 
-            Divider()
+            FluidHairline()
                 .overlay(Color.white.opacity(0.10))
 
             HStack(spacing: 10) {
@@ -1592,7 +1440,7 @@ struct OnboardingFlowView: View {
 
                 Spacer()
 
-                Text(self.installations.latestDescriptors[model.id]?.downloadSize ?? model.downloadSize)
+                Text(self.installations.downloadSize(for: model))
                     .font(self.theme.typography.bodySmallStrong)
                     .foregroundStyle(.white)
                     .lineLimit(1)
@@ -1605,10 +1453,9 @@ struct OnboardingFlowView: View {
 
                     if isPreparing {
                         self.onboardingModelActionButton(
-                            id: "\(route.id)-cancel",
                             title: self.asr.isCancellingModelPreparation || self.asr.isCancellingModelDownload ? "Cancelling…" : "Cancel",
                             systemImage: "xmark",
-                            tone: .secondary,
+                            role: .secondary,
                             width: 104,
                             isDisabled: self.asr.isCancellingModelPreparation || self.asr.isCancellingModelDownload
                         ) {
@@ -1619,10 +1466,9 @@ struct OnboardingFlowView: View {
                 .frame(height: 42, alignment: .center)
             } else if isDownloaded, isBuiltInAppleModel {
                 self.onboardingModelActionButton(
-                    id: "\(route.id)-activate",
                     title: self.onboardingModelActionButtonTitle(isPreparing: false, isDownloaded: true, isReady: isReady),
                     systemImage: isReady ? "checkmark" : "bolt.fill",
-                    tone: .primary,
+                    role: .primary,
                     width: nil,
                     isDisabled: areModelActionsBlocked || isReady
                 ) {
@@ -1636,10 +1482,9 @@ struct OnboardingFlowView: View {
                     }
                 } else {
                     self.onboardingModelActionButton(
-                        id: "\(route.id)-retry-check",
                         title: "Retry check",
                         systemImage: "arrow.clockwise",
-                        tone: .primary,
+                        role: .primary,
                         width: nil,
                         isDisabled: false
                     ) { self.installations.refresh() }
@@ -1649,37 +1494,33 @@ struct OnboardingFlowView: View {
                 HStack(spacing: 8) {
                     if hasUpdate {
                         self.onboardingModelActionButton(
-                            id: "\(route.id)-update",
                             title: "Update",
-                            systemImage: "arrow.down.circle",
-                            tone: .update,
-                            width: 84,
+                            systemImage: nil,
+                            role: .secondary,
+                            width: nil,
                             isDisabled: areModelActionsBlocked
                         ) { self.updateOnboardingRoute(route) }
                     }
                     self.onboardingModelActionButton(
-                        id: "\(route.id)-activate",
                         title: hasUpdate && isReady ? "Active" : self.onboardingModelActionButtonTitle(isPreparing: false, isDownloaded: true, isReady: isReady),
-                        systemImage: isReady ? "checkmark" : "bolt.fill",
-                        tone: hasUpdate ? .secondary : .primary,
-                        width: hasUpdate ? 88 : 124,
+                        systemImage: hasUpdate ? nil : isReady ? "checkmark" : "bolt.fill",
+                        role: hasUpdate ? .secondary : .primary,
+                        width: hasUpdate ? nil : 124,
                         isDisabled: areModelActionsBlocked || isReady
                     ) { self.prepareOnboardingRoute(route) }
                     self.onboardingModelActionButton(
-                        id: "\(route.id)-uninstall",
                         title: "Delete",
-                        systemImage: "trash",
-                        tone: .destructive,
-                        width: hasUpdate ? 72 : 124,
+                        systemImage: hasUpdate ? nil : "trash",
+                        role: .destructive,
+                        width: hasUpdate ? nil : 124,
                         isDisabled: areModelActionsBlocked
                     ) { self.uninstallOnboardingRoute(route) }
                 }
             } else {
                 self.onboardingModelActionButton(
-                    id: "\(route.id)-download-activate",
                     title: self.onboardingModelActionButtonTitle(isPreparing: false, isDownloaded: false, isReady: false),
                     systemImage: "arrow.down.circle.fill",
-                    tone: .primary,
+                    role: .primary,
                     width: nil,
                     isDisabled: areModelActionsBlocked
                 ) {
@@ -1695,7 +1536,7 @@ struct OnboardingFlowView: View {
                 .overlay(
                     shape.stroke(
                         isSelected
-                            ? FluidOnboardingLandingColors.blue.opacity(isHovered ? 0.92 : 0.78)
+                            ? self.theme.look.text.opacity(0.6)
                             : (isHovered ? Color.white.opacity(0.20) : Color.white.opacity(0.10)),
                         lineWidth: isSelected ? 1.4 : 1
                     )
@@ -1760,8 +1601,7 @@ struct OnboardingFlowView: View {
                       self.asr.modelPreparationPhase == .downloading,
                       let progress = self.asr.downloadProgress
             {
-                ProgressView(value: progress)
-                    .tint(FluidOnboardingLandingColors.blue)
+                FluidProgressBar(fraction: progress)
 
                 HStack(spacing: 6) {
                     Text(self.asr.modelPreparationStatusText)
@@ -1871,122 +1711,29 @@ struct OnboardingFlowView: View {
     }
 
     private func onboardingModelActionButton(
-        id: String,
         title: String,
-        systemImage: String,
-        tone: OnboardingPillButtonTone = .primary,
+        systemImage: String?,
+        role: FluidActionRole = .primary,
         width: CGFloat?,
         isDisabled: Bool,
         action: @escaping () -> Void
     ) -> some View {
-        let isHovered = self.hoveredModelActionButtonID == id && !isDisabled
-
-        return self.onboardingPillButton(
-            configuration: OnboardingPillButtonConfiguration(
-                title: title,
-                systemImage: systemImage,
-                tone: tone,
-                width: width,
-                height: 36,
-                fontSize: 12,
-                iconSize: 14,
-                isHovered: isHovered,
-                isEnabled: !isDisabled
-            ),
-            action: action
-        ) { isHovered in
-            self.setHoveredModelActionButton(isHovered ? id : nil)
+        Button(action: action) {
+            if let systemImage {
+                Label(title, systemImage: systemImage)
+            } else {
+                Text(title)
+            }
         }
-    }
-
-    private func onboardingPillButton(
-        configuration: OnboardingPillButtonConfiguration,
-        action: @escaping () -> Void,
-        onHover: @escaping (Bool) -> Void
-    ) -> some View {
-        let shape = Capsule()
-        let accentColor: Color = switch configuration.tone {
-        case .destructive: .red
-        case .update: .orange
-        default: FluidOnboardingLandingColors.blue
-        }
-        let isFilledTone = configuration.tone != .secondary
-        let fillColor: Color = {
-            switch configuration.tone {
-            case .primary, .destructive, .update:
-                return accentColor.opacity(configuration.isEnabled ? 1 : 0.34)
-            case .secondary:
-                return Color.white.opacity(configuration.isEnabled ? (configuration.isHovered ? 0.11 : 0.07) : 0.045)
-            }
-        }()
-        let borderColor: Color = {
-            switch configuration.tone {
-            case .primary, .destructive, .update:
-                return Color.white.opacity(configuration.isHovered && configuration.isEnabled ? 0.30 : 0)
-            case .secondary:
-                return configuration.isHovered && configuration.isEnabled ? FluidOnboardingLandingColors.blue.opacity(0.30) : Color.white.opacity(0.07)
-            }
-        }()
-        let foregroundOpacity: Double = configuration.isEnabled ? (isFilledTone ? 1.0 : (configuration.isHovered ? 0.94 : 0.78)) : 0.42
-        let shadowOpacity: Double = {
-            guard configuration.isEnabled else { return 0 }
-            switch configuration.tone {
-            case .primary, .destructive, .update:
-                return configuration.isHovered ? 0.56 : 0.26
-            case .secondary:
-                return configuration.isHovered ? 0.08 : 0
-            }
-        }()
-        let ringOpacity: Double = configuration.isHovered && configuration.isEnabled ? 0.50 : 0
-
-        return Button {
-            action()
-        } label: {
-            HStack(spacing: configuration.systemImage == nil ? 0 : 8) {
-                if let systemImage = configuration.systemImage {
-                    Image(systemName: systemImage)
-                        .font(.fluidSystem(size: configuration.iconSize, weight: .bold))
-                }
-
-                Text(configuration.title)
-                    .font(.fluidSystem(size: configuration.fontSize, weight: .semibold))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.72)
-            }
-            .foregroundStyle(.white.opacity(foregroundOpacity))
-            .frame(width: configuration.width, height: configuration.height)
-            .frame(maxWidth: configuration.width == nil ? .infinity : nil)
-            .background(
-                shape
-                    .fill(fillColor)
-                    .overlay(shape.fill(Color.white.opacity(isFilledTone && configuration.isHovered && configuration.isEnabled ? 0.10 : 0)))
-                    .overlay(shape.stroke(borderColor, lineWidth: configuration.isHovered && configuration.isEnabled ? 1.2 : 1))
-                    .overlay(
-                        shape
-                            .stroke(accentColor.opacity(ringOpacity), lineWidth: configuration.isHovered && configuration.isEnabled ? 1.4 : 1)
-                            .padding(-2)
-                    )
-                    .shadow(
-                        color: accentColor.opacity(shadowOpacity),
-                        radius: configuration.isHovered && configuration.isEnabled ? 16 : 9,
-                        x: 0,
-                        y: configuration.isHovered && configuration.isEnabled ? 6 : 3
-                    )
-            )
-            .contentShape(shape)
-        }
-        .buttonStyle(.plain)
+        .fluidAction(role, fillsWidth: true)
+        .frame(width: width)
         .focusable(false)
-        .contentShape(shape)
-        .disabled(!configuration.isEnabled)
-        .onHover { isHovered in
-            onHover(isHovered && configuration.isEnabled)
-        }
+        .disabled(isDisabled)
     }
 
     private func onboardingModelTooltip(for route: VoiceEngineLanguageRoute) -> String {
         let model = route.model
-        let downloadSize = self.installations.latestDescriptors[model.id]?.downloadSize ?? model.downloadSize
+        let downloadSize = self.installations.downloadSize(for: model)
         let credit = model.parakeetDescriptor.map { "\n\($0.creditLine)" } ?? ""
         return "\(self.onboardingModelSubtitle(for: model)) - \(downloadSize)\n\(model.cardDescription)\(credit)"
     }
@@ -2007,6 +1754,8 @@ struct OnboardingFlowView: View {
             return "Parakeet Flash"
         case .cohereTranscribeSixBit:
             return "Cohere"
+        case .cohereV2, .cohereV2Nano:
+            return model.displayName
         case .nemotronStreaming:
             return "Nemotron Streaming"
         case .nemotronOffline:
@@ -2080,24 +1829,11 @@ struct OnboardingFlowView: View {
 
             if !isReady {
                 let actionIcon = ["Open Settings", "Show Guide"].contains(actionTitle) ? "arrow.up.right" : "hand.tap.fill"
-                let buttonID = "permission-\(stepNumber)"
 
-                self.onboardingPillButton(
-                    configuration: OnboardingPillButtonConfiguration(
-                        title: actionTitle,
-                        systemImage: actionIcon,
-                        tone: .primary,
-                        width: 132,
-                        height: 36,
-                        fontSize: 12,
-                        iconSize: 10,
-                        isHovered: self.hoveredPermissionButtonID == buttonID,
-                        isEnabled: true
-                    ),
-                    action: action
-                ) { isHovered in
-                    self.setHoveredPermissionButton(isHovered ? buttonID : nil)
-                }
+                Button(actionTitle, systemImage: actionIcon, action: action)
+                    .fluidAction(.primary, fillsWidth: true)
+                    .frame(width: 144)
+                    .focusable(false)
             }
         }
         .padding(.horizontal, 18)
@@ -2126,6 +1862,10 @@ struct OnboardingFlowView: View {
             return self.settings.selectedAppleSpeechLocaleIdentifier == localeIdentifier
         case let .cohere(language):
             return self.settings.selectedCohereLanguage == language
+        case let .cohereV2(language):
+            return self.settings.selectedCohereV2Language == language
+        case let .indic(language, script):
+            return self.settings.selectedIndicLanguage == language && self.settings.selectedIndicScript == script
         case let .nemotron(language):
             return self.settings.selectedNemotronLanguage == language
         }
@@ -2135,6 +1875,9 @@ struct OnboardingFlowView: View {
         let oldModel = self.settings.selectedSpeechModel
         let oldAppleSpeechLocaleIdentifier = self.settings.selectedAppleSpeechLocaleIdentifier
         let oldCohereLanguage = self.settings.selectedCohereLanguage
+        let oldCohereV2Language = self.settings.selectedCohereV2Language
+        let oldIndicLanguage = self.settings.selectedIndicLanguage
+        let oldIndicScript = self.settings.selectedIndicScript
         let oldNemotronLanguage = self.settings.selectedNemotronLanguage
 
         self.selectedModelRouteID = route.id
@@ -2148,6 +1891,10 @@ struct OnboardingFlowView: View {
             languageChanged = oldAppleSpeechLocaleIdentifier != self.settings.selectedAppleSpeechLocaleIdentifier
         case .cohere:
             languageChanged = oldCohereLanguage != self.settings.selectedCohereLanguage
+        case .cohereV2:
+            languageChanged = oldCohereV2Language != self.settings.selectedCohereV2Language
+        case .indic:
+            languageChanged = oldIndicLanguage != self.settings.selectedIndicLanguage || oldIndicScript != self.settings.selectedIndicScript
         case .nemotron:
             languageChanged = oldNemotronLanguage != self.settings.selectedNemotronLanguage
         }
@@ -2165,28 +1912,6 @@ struct OnboardingFlowView: View {
         } else {
             withAnimation(.easeOut(duration: 0.14)) {
                 self.hoveredModelRouteID = routeID
-            }
-        }
-    }
-
-    private func setHoveredModelActionButton(_ buttonID: String?) {
-        guard self.hoveredModelActionButtonID != buttonID else { return }
-        if self.reduceMotion {
-            self.hoveredModelActionButtonID = buttonID
-        } else {
-            withAnimation(.easeOut(duration: 0.14)) {
-                self.hoveredModelActionButtonID = buttonID
-            }
-        }
-    }
-
-    private func setHoveredPermissionButton(_ buttonID: String?) {
-        guard self.hoveredPermissionButtonID != buttonID else { return }
-        if self.reduceMotion {
-            self.hoveredPermissionButtonID = buttonID
-        } else {
-            withAnimation(.easeOut(duration: 0.14)) {
-                self.hoveredPermissionButtonID = buttonID
             }
         }
     }
@@ -2268,6 +1993,17 @@ struct OnboardingFlowView: View {
 }
 
 private extension OnboardingFlowView {
+    @ViewBuilder
+    var voiceModelContinueHint: some View {
+        if self.isModelPreparationInProgress {
+            Text("Continue when the voice model is ready.")
+                .font(self.theme.typography.captionStrong)
+                .foregroundStyle(AppTheme.Look.dark.highlightText)
+                .multilineTextAlignment(.trailing)
+                .padding(.trailing, self.theme.metrics.spacing.sm)
+        }
+    }
+
     func updateOnboardingRoute(_ route: VoiceEngineLanguageRoute) {
         guard self.installations.canUseModelActions, !self.asr.isRunning,
               self.asr.activeExclusiveActivity == nil, !self.isModelPreparationInProgress,
@@ -2301,7 +2037,7 @@ private extension OnboardingFlowView {
             ),
             progressValue: self.compactProgressValue,
             glowCenter: self.landingGlowCenter,
-            shortcutDisplay: self.onboardingShortcutDisplay,
+            shortcuts: self.onboardingShortcuts,
             isRunning: self.asr.isRunning || self.asr.isStarting,
             isListening: self.asr.isRunning,
             isRecordingShortcut: self.isRecordingPrimaryShortcut,
@@ -2357,6 +2093,10 @@ private extension OnboardingFlowView {
             return self.settings.selectedAppleSpeechLocaleIdentifier == localeIdentifier
         case let .cohere(language):
             return self.settings.selectedCohereLanguage == language
+        case let .cohereV2(language):
+            return self.settings.selectedCohereV2Language == language
+        case let .indic(language, script):
+            return self.settings.selectedIndicLanguage == language && self.settings.selectedIndicScript == script
         case let .nemotron(language):
             return self.settings.selectedNemotronLanguage == language
         }
@@ -2519,7 +2259,7 @@ private struct OnboardingMicrophoneSetupPanel: View {
 
     private var status: (text: String, color: Color) {
         if let errorMessage, errorMessage.isEmpty == false {
-            return ("Microphone unavailable", Color.orange)
+            return ("Microphone unavailable", Color.white)
         }
         return ("Input level", Color.white.opacity(0.52))
     }
@@ -2539,7 +2279,7 @@ private struct OnboardingMicrophoneSetupPanel: View {
                 if self.devices.isEmpty {
                     Text("No microphone available")
                         .font(.fluidSystem(size: 12, weight: .semibold))
-                        .foregroundStyle(Color.orange.opacity(0.9))
+                        .foregroundStyle(.white)
                 } else {
                     FluidDropdownPicker(
                         "Input microphone",

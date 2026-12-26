@@ -10,9 +10,8 @@ let package = Package(
     ],
     dependencies: [
         .package(path: "Vendor/WebRTCAudioProcessing"),
-        .package(url: "https://github.com/mxcl/AppUpdater.git", from: "1.0.0"),
-        .package(url: "https://github.com/altic-dev/FluidAudio.git", revision: "386f7195670b77f2954c7ee143ec63fcb50b6c3b"),
-        .package(url: "https://github.com/mxcl/PromiseKit", from: "6.0.0"),
+        .package(url: "https://github.com/hummingbird-project/hummingbird.git", from: "2.28.1"),
+        .package(url: "https://github.com/altic-dev/FluidAudio.git", revision: "296b04be9cb0f05c62bcb0ad12efe54d98c7bf1f"),
         .package(url: "https://github.com/altic-dev/DynamicNotchKit.git", revision: "50dc8565469cc80bbbe3c0d5dd902585a2d67986"),
         .package(url: "https://github.com/altic-dev/transcribe-cpp-swift.git", exact: "0.1.2"),
         .package(url: "https://github.com/zepdb/zeppelin-embed.git", exact: "0.4.1"),
@@ -28,17 +27,18 @@ let package = Package(
         .executableTarget(
             name: "FluidVoice",
             dependencies: [
-                "AppUpdater",
                 "CoreAudioCaptureSupport",
                 "FluidAudio",
-                "PromiseKit",
                 "DynamicNotchKit",
+                .product(name: "Hummingbird", package: "hummingbird"),
                 .product(name: "FluidAEC3Bridge", package: "WebRTCAudioProcessing"),
                 .product(name: "TranscribeCpp", package: "transcribe-cpp-swift"),
                 .product(name: "ZeppelinEmbed", package: "zeppelin-embed"),
             ],
             resources: [
+                .copy("Resources/cohere-metal-LICENSE.txt"),
                 .copy("Resources/speech-model-check.pcm"),
+                .process("Resources/FluidSpeechProPreprocessor.mlpackage"),
             ],
             linkerSettings: [
                 .linkedLibrary("sqlite3"),

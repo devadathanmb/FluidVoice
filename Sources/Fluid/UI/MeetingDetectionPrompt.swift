@@ -18,7 +18,7 @@ private enum MeetingPromptLayout {
 }
 
 /// Floating "Meeting detected" prompt — a NEW controller, deliberately separate from
-/// `MeetingRecordingPillController`. The pill's contract (state-driven order-out, fixed 84×32
+/// `MeetingRecordingPillController`. The pill's contract (state-driven order-out, fixed
 /// size, recording a11y label) fights a prompt mode, so this reuses only the shared panel
 /// factory, not the pill's controller.
 @MainActor
@@ -28,6 +28,10 @@ final class MeetingDetectionPromptController: ObservableObject {
     enum SuppressionReason: String, Equatable {
         case dictationOverlay = "dictation-overlay"
         case fullscreenOtherApp = "fullscreen-other-app"
+    }
+
+    static var promptIcon: NSImage? {
+        NSImage(named: "AppIcon") ?? NSApp.applicationIconImage
     }
 
     static let panelSize = MeetingPromptLayout.panelSize
@@ -231,7 +235,7 @@ final class MeetingDetectionPromptController: ObservableObject {
         self.cancelSuppressionRetry()
         self.request = request
         let resolved = NSWorkspace.shared.urlForApplication(withBundleIdentifier: request.bundleIdentifier)
-        self.appIcon = NSImage(named: "AppIcon") ?? NSApp.applicationIconImage
+        self.appIcon = Self.promptIcon
         let appName = resolved.flatMap {
             FileManager.default.displayName(atPath: $0.path).replacingOccurrences(of: ".app", with: "")
         } ?? "Meeting"
@@ -557,7 +561,42 @@ private struct MeetingPromptProgress: View {
 private struct MeetingDetectionPromptContent: View {
     @ObservedObject var controller: MeetingDetectionPromptController
 
-    @Environment(\.theme) private var theme
+    @ObservedObject private var settings = SettingsStore.shared
+    @State private var match: (request: InviteRequest, invite: MeetingInviteSummary)?
+    @State private var calendarRevision = 0
+
+    private struct InviteRequest: Equatable {
+        let episodeID: UUID
+        let excluded: Set<String>
+        let revision: Int
+    }
+
+    private var inviteRequest: InviteRequest? {
+        guard self.settings.fluidMeetEnabled, self.settings.meetingCalendarEnabled,
+              let request = self.controller.request, request.cta == .record, request.calendarCall != nil else { return nil }
+        return InviteRequest(episodeID: request.episodeID, excluded: self.settings.meetingCalendarDisabledIDs, revision: self.calendarRevision)
+    }
+
+    private var invite: MeetingInviteSummary? {
+        guard let match, match.request == self.inviteRequest else { return nil }
+        return match.invite
+    }
+
+    private func loadInvite() async {
+        guard let key = self.inviteRequest, let request = self.controller.request else {
+            self.match = nil
+            return
+        }
+        let now = Date()
+        let invite = await Task.detached(priority: .utility) {
+            let provider = EventKitMeetingCalendarProvider()
+            let events = provider.events(from: now, to: now.addingTimeInterval(MeetingCalendarEventMatcher.earlyStart), excludingCalendarIDs: key.excluded, forPrompt: true)
+            return request.matchingInvite(in: events, at: now)
+        }.value
+        guard !Task.isCancelled, self.inviteRequest == key else { return }
+        self.match = invite.map { (key, $0) }
+    }
+
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private func dismissProgress(at now: Date) -> some View {
@@ -572,14 +611,60 @@ private struct MeetingDetectionPromptContent: View {
     }
 
     var body: some View {
-        HStack(spacing: 10) {
-            Button { self.controller.dismissTapped() } label: {
-                Image(systemName: "xmark")
+        MeetingDetectionPromptFace(
+            appIcon: self.controller.appIcon,
+            title: self.invite?.title ?? "Record this meeting?",
+            appName: self.invite.map { "\($0.start.formatted(date: .omitted, time: .shortened)) · \(self.controller.appDisplayName)" } ?? self.controller.appDisplayName,
+            cta: self.controller.request?.cta ?? .record,
+            isStarting: self.controller.isStarting,
+            error: self.controller.startErrorMessage,
+            onDismiss: self.controller.dismissTapped,
+            onStart: self.controller.startTapped,
+            onOptOut: self.controller.dontShowAgainTapped
+        ) {
+            if self.controller.request != nil, self.controller.remainingAutoDismissSeconds > 0 {
+                Group {
+                    if self.controller.isAutoDismissPaused {
+                        self.dismissProgress(at: Date())
+                    } else {
+                        TimelineView(.periodic(from: .now, by: 1)) { timeline in
+                            self.dismissProgress(at: timeline.date)
+                        }
+                    }
+                }
             }
-            .fluidGlassAction(circular: true, quiet: true)
-            .disabled(self.controller.isStarting)
-            .help("Dismiss")
-            if let icon = self.controller.appIcon {
+        }
+        .onHover { hovering in
+            if hovering { self.controller.pauseAutoDismiss() } else { self.controller.resumeAutoDismiss() }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel([self.invite?.title ?? "Record this meeting?", self.invite?.start.formatted(date: .omitted, time: .shortened), self.controller.appDisplayName].compactMap { $0 }.joined(separator: ". "))
+        .task(id: self.inviteRequest) { await self.loadInvite() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            if self.inviteRequest != nil { self.calendarRevision &+= 1 }
+        }
+    }
+}
+
+/// The live panel and the calendar chooser use the same face at its native size.
+private struct MeetingDetectionPromptFace<Progress: View>: View {
+    @Environment(\.theme) private var theme
+    let appIcon: NSImage?
+    let title: String
+    let appName: String
+    let cta: MeetingAutoDetector.PromptCTA
+    let isStarting: Bool
+    let error: String?
+    let onDismiss: () -> Void
+    let onStart: () -> Void
+    let onOptOut: () -> Void
+    @ViewBuilder let progress: () -> Progress
+
+    var body: some View {
+        HStack(spacing: 10) {
+            FluidCloseButton(title: "Dismiss") { self.onDismiss() }
+                .disabled(self.isStarting)
+            if let icon = self.appIcon {
                 Image(nsImage: icon)
                     .resizable()
                     .aspectRatio(contentMode: .fit)
@@ -591,26 +676,27 @@ private struct MeetingDetectionPromptContent: View {
                     .frame(width: 32, height: 32)
             }
             VStack(alignment: .leading, spacing: 2) {
-                Text("Record this meeting?")
+                Text(self.title)
+                    .help(self.title)
                     .font(self.theme.typography.bodyStrong)
                     .foregroundStyle(self.theme.palette.primaryText)
                     .lineLimit(1)
-                if let error = self.controller.startErrorMessage {
-                    Text(error).foregroundStyle(self.theme.palette.warning).help(error)
+                if let error = self.error {
+                    Text(error).foregroundStyle(self.theme.look.text).help(error)
                 } else {
-                    Text(self.controller.isStarting ? "Starting…" : self.controller.appDisplayName)
+                    Text(self.isStarting ? "Starting…" : self.appName)
                         .foregroundStyle(self.theme.palette.secondaryText)
                 }
             }
             .font(self.theme.typography.caption)
             .lineLimit(1)
             Spacer(minLength: 0)
-            FluidSplitAction(title: self.controller.request?.cta == .setup ? "Set up" : "Record") {
-                self.controller.startTapped()
+            FluidSplitAction(title: self.cta == .setup ? "Set up" : "Record") {
+                self.onStart()
             } options: {
-                Button("Don’t show again") { self.controller.dontShowAgainTapped() }
+                Button("Don’t show again") { self.onOptOut() }
             }
-            .disabled(self.controller.isStarting)
+            .disabled(self.isStarting)
         }
         .padding(.horizontal, 12)
         .padding(.top, 4)
@@ -618,27 +704,40 @@ private struct MeetingDetectionPromptContent: View {
         .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(self.theme.palette.contentBackground.opacity(0.98)))
         .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(self.theme.palette.separator.opacity(0.55), lineWidth: 1))
         .overlay(alignment: .top) {
-            if self.controller.request != nil, self.controller.remainingAutoDismissSeconds > 0 {
-                Group {
-                    if self.controller.isAutoDismissPaused {
-                        self.dismissProgress(at: Date())
-                    } else {
-                        TimelineView(.periodic(from: .now, by: 1)) { timeline in
-                            self.dismissProgress(at: timeline.date)
-                        }
-                    }
-                }
+            self.progress()
                 .padding(.horizontal, 24)
                 .padding(.top, 4)
                 .allowsHitTesting(false)
-            }
         }
         .shadow(color: .black.opacity(0.35), radius: 16, x: 0, y: 6)
-        .onHover { hovering in
-            if hovering { self.controller.pauseAutoDismiss() } else { self.controller.resumeAutoDismiss() }
+    }
+}
+
+struct MeetingDetectionPromptExample: View {
+    private var startTime: String {
+        let calendar = Calendar.current
+        let time = calendar.date(from: DateComponents(year: 2026, month: 6, day: 1, hour: 14)) ?? .now
+        return time.formatted(date: .omitted, time: .shortened)
+    }
+
+    var body: some View {
+        MeetingDetectionPromptFace(
+            appIcon: MeetingDetectionPromptController.promptIcon,
+            title: "Design review",
+            appName: "\(self.startTime) · Google Meet",
+            cta: .record,
+            isStarting: false,
+            error: nil,
+            onDismiss: {},
+            onStart: {},
+            onOptOut: {}
+        ) {
+            MeetingPromptProgress(value: 0.35)
         }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("Record this meeting? \(self.controller.appDisplayName). Nothing is recording yet. Record, or dismiss.")
+        .allowsHitTesting(false)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Example meeting prompt. Design review at \(self.startTime). Google Meet.")
+        .accessibilityAddTraits(.isImage)
     }
 }
 
@@ -661,7 +760,9 @@ final class MeetingStillRecordingNudgeController: ObservableObject {
     private var countdownTask: Task<Void, Never>?
     private let now: () -> TimeInterval
 
-    var presentationID: UUID? { self.countdown.ticket?.generation }
+    var presentationID: UUID? {
+        self.countdown.ticket?.generation
+    }
 
     init(now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
         self.now = now
@@ -767,11 +868,9 @@ private struct MeetingStillRecordingNudgeContent: View {
     var body: some View {
         let presentationID = self.controller.presentationID
         HStack(spacing: 10) {
-            Button { self.controller.dismiss(presentationID: presentationID) } label: { Image(systemName: "xmark") }
-                .fluidGlassAction(circular: true, quiet: true)
-                .help("Keep recording")
+            FluidCloseButton(title: "Keep recording") { self.controller.dismiss(presentationID: presentationID) }
             Image(systemName: "clock.badge.exclamationmark")
-                .foregroundStyle(self.theme.palette.warning)
+                .foregroundStyle(self.theme.look.text)
                 .frame(width: 32, height: 32)
             VStack(alignment: .leading, spacing: 2) {
                 Text("Meeting ended")
@@ -779,7 +878,7 @@ private struct MeetingStillRecordingNudgeContent: View {
                     .foregroundStyle(self.theme.palette.primaryText)
                 Text("Stopping in \(self.controller.secondsRemaining)s")
                     .font(self.theme.typography.caption)
-                    .monospacedDigit()
+                    .fluidMonospacedDigit()
                     .foregroundStyle(self.theme.palette.secondaryText)
             }
             .lineLimit(1)
@@ -787,11 +886,12 @@ private struct MeetingStillRecordingNudgeContent: View {
             FluidGlassControlGroup {
                 HStack(spacing: 4) {
                     Button("Stop now") { self.controller.stopNow(presentationID: presentationID) }
-                        .fluidGlassAction(quiet: true)
+                        .fluidAction(quiet: true)
                         .help("Stop recording and transcribe this meeting")
                         .accessibilityIdentifier("meeting-end-stop-now")
                     Button("Keep recording") { self.controller.dismiss(presentationID: presentationID) }
-                        .buttonStyle(FluidOutlinedButtonStyle(height: 34))
+                        .fluidAction()
+                        .fixedSize(horizontal: true, vertical: false)
                         .accessibilityIdentifier("meeting-end-keep-recording")
                 }
             }

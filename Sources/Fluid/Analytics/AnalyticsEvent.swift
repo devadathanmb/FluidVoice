@@ -2,24 +2,22 @@ import Foundation
 
 /// Allowed analytics event names.
 enum AnalyticsEvent: String {
+    /// Sent once per active day with a dedicated installation ID.
     case activeUser = "active_user"
-    case usageDailySummary = "usage_daily_summary"
-    case modelUsageDailySummary = "model_usage_daily_summary"
-    case insertionLatencyDailySummary = "insertion_latency_daily_summary"
+    case dailySummary = "daily_summary"
     case onboardingStarted = "onboarding_started"
     case onboardingStepViewed = "onboarding_step_viewed"
     case onboardingStepCompleted = "onboarding_step_completed"
     case onboardingCompleted = "onboarding_completed"
     case onboardingTryoutFinished = "onboarding_tryout_finished"
-    case modelDownloadStarted = "model_download_started"
     case modelDownloadFinished = "model_download_finished"
     case dictationPerformanceDailySummary = "dictation_performance_daily_summary"
 }
 
 enum AnalyticsBuildPolicy {
-    // Release artifacts identify the beta cohort in their installed version
-    // (e.g. 1.6.10-beta.1). The updater preference only selects future updates;
-    // enabling it on a stable installation must not turn on beta telemetry.
+    /// Release artifacts identify the beta cohort in their installed version
+    /// (e.g. 1.6.10-beta.1). The updater preference only selects future updates;
+    /// enabling it on a stable installation must not turn on beta telemetry.
     static func automaticallyCollectsDictationPerformance(appVersion: String) -> Bool {
         appVersion
             .lowercased()
@@ -53,16 +51,47 @@ enum DictationPerformanceLogSummary {
     }
 }
 
-enum AnalyticsActivityKind: String {
-    case app
-    case coreAction = "core_action"
-}
-
 enum AnalyticsUsageMode: String {
     case dictation
     case command
     case edit
     case meeting
+}
+
+enum AnalyticsReviewSource: String {
+    case home, stats, notification, popup
+}
+
+/// Year in Review activity. Carries which slide, never what the slide says.
+enum AnalyticsReviewEvent {
+    case available
+    case played(AnalyticsReviewSource)
+    case finished
+    case closed(ReviewScene.Kind)
+    case shareOpened(ReviewScene.Kind)
+
+    enum Metric: String {
+        case available, played, finished, closed
+        case shareOpened = "share_opened"
+    }
+
+    var metric: Metric {
+        switch self {
+        case .available: .available
+        case .played: .played
+        case .finished: .finished
+        case .closed: .closed
+        case .shareOpened: .shareOpened
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .available, .finished: ""
+        case let .played(source): source.rawValue
+        case let .closed(slide), let .shareOpened(slide): slide.rawValue
+        }
+    }
 }
 
 enum AnalyticsModelRole: String {
@@ -107,7 +136,7 @@ enum AnalyticsInsertionOutcome: String {
     case pasteNotLanded = "paste_not_landed"
 }
 
-struct AnalyticsModelDescriptor: Equatable {
+nonisolated struct AnalyticsModelDescriptor: Equatable {
     let provider: String
     let model: String
 

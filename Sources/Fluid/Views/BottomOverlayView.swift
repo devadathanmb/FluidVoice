@@ -185,7 +185,7 @@ final class BottomOverlayWindowController {
             self.window?.ignoresMouseEvents = false
         }
         self.window?.alphaValue = 1
-        CATransaction.setCompletionBlock {
+        CATransaction.appendCompletionBlock {
             DebugLogger.shared.debug(
                 "SHOW_COMMIT elapsedMs=\(Int(((ProcessInfo.processInfo.systemUptime - startedAt) * 1000).rounded()))",
                 source: "StopTiming"
@@ -315,7 +315,7 @@ final class BottomOverlayWindowController {
         // Everything below runs after the transaction carrying alpha 0 has been
         // committed to WindowServer, so SwiftUI state churn and the
         // ignoresMouseEvents fence can never delay the visual removal.
-        CATransaction.setCompletionBlock { [weak self] in
+        CATransaction.appendCompletionBlock { [weak self] in
             MainActor.assumeIsolated {
                 DebugLogger.shared.debug(
                     "HIDE_COMMIT elapsedMs=\(Int(((ProcessInfo.processInfo.systemUptime - startedAt) * 1000).rounded()))",
@@ -367,6 +367,7 @@ final class BottomOverlayWindowController {
         var trace = OverlayCloseTrace("bottom.clearState")
         defer { trace.finish() }
         NotchContentState.shared.setBottomOverlayPresented(false)
+        NotchContentState.shared.isAutoSendArmed = false
         trace.mark("presentedFalse")
         self.endReleaseTransition(flushDeferredUpdate: false)
         trace.mark("releaseTransition")
@@ -471,6 +472,7 @@ final class BottomOverlayWindowController {
 
         window.alphaValue = 0
         NotchContentState.shared.setBottomOverlayPresented(false)
+        NotchContentState.shared.isAutoSendArmed = false
         self.endReleaseTransition(flushDeferredUpdate: false)
         NotchContentState.shared.setBottomOverlayDismissing(false)
         NotchContentState.shared.targetAppIcon = nil
@@ -1664,31 +1666,8 @@ private struct BottomOverlayModeMenuView: View {
     }
 
     private func rowBackground(isSelected: Bool, rowID: String) -> some View {
-        let isHovered = self.hoveredRowID == rowID
-        let fillColor: Color
-        if isSelected {
-            fillColor = Color.white.opacity(0.28)
-        } else if isHovered {
-            fillColor = Color.white.opacity(0.20)
-        } else {
-            fillColor = Color.clear
-        }
-
-        let strokeColor: Color
-        if isSelected {
-            strokeColor = Color.white.opacity(0.38)
-        } else if isHovered {
-            strokeColor = Color.white.opacity(0.24)
-        } else {
-            strokeColor = Color.clear
-        }
-
-        return RoundedRectangle(cornerRadius: 7)
-            .fill(fillColor)
-            .overlay(
-                RoundedRectangle(cornerRadius: 7)
-                    .stroke(strokeColor, lineWidth: 1)
-            )
+        RoundedRectangle(cornerRadius: 8, style: .continuous)
+            .fill(FluidInteractionVisuals.fill(AppTheme.dark.palette, isSelected: isSelected, isHovered: self.hoveredRowID == rowID))
     }
 
     @ViewBuilder
@@ -1706,13 +1685,7 @@ private struct BottomOverlayModeMenuView: View {
                     .font(.fluidSystem(size: 15, weight: .semibold))
                 Spacer()
                 if !shortcut.isEmpty {
-                    Text(shortcut)
-                        .font(.fluidSystem(size: 11, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.7))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.white.opacity(0.08))
-                        .clipShape(Capsule())
+                    FluidKeycap(text: shortcut)
                 }
                 if isSelected {
                     Image(systemName: "checkmark")
@@ -1734,7 +1707,7 @@ private struct BottomOverlayModeMenuView: View {
             self.modeRow("Dictate", mode: .dictation, rowID: "dictate")
             self.modeRow("Edit", mode: .edit, rowID: "edit")
 
-            Divider()
+            FluidHairline()
                 .padding(.vertical, 4)
 
             self.modeRow("Command", mode: .command, rowID: "command")
@@ -1782,31 +1755,8 @@ private struct BottomOverlayPromptMenuView: View {
     }
 
     private func rowBackground(isSelected: Bool, rowID: String) -> some View {
-        let isHovered = self.hoveredRowID == rowID
-        let fillColor: Color
-        if isSelected {
-            fillColor = Color.white.opacity(0.28)
-        } else if isHovered {
-            fillColor = Color.white.opacity(0.20)
-        } else {
-            fillColor = Color.clear
-        }
-
-        let strokeColor: Color
-        if isSelected {
-            strokeColor = Color.white.opacity(0.38)
-        } else if isHovered {
-            strokeColor = Color.white.opacity(0.24)
-        } else {
-            strokeColor = Color.clear
-        }
-
-        return RoundedRectangle(cornerRadius: self.rowCornerRadius)
-            .fill(fillColor)
-            .overlay(
-                RoundedRectangle(cornerRadius: self.rowCornerRadius)
-                    .stroke(strokeColor, lineWidth: 1)
-            )
+        RoundedRectangle(cornerRadius: 8, style: .continuous)
+            .fill(FluidInteractionVisuals.fill(AppTheme.dark.palette, isSelected: isSelected, isHovered: self.hoveredRowID == rowID))
     }
 
     private func shortcutDisplay(for selection: SettingsStore.DictationPromptSelection) -> String? {
@@ -1837,22 +1787,10 @@ private struct BottomOverlayPromptMenuView: View {
     @ViewBuilder
     private func shortcutBadge(for selection: SettingsStore.DictationPromptSelection) -> some View {
         if !self.isCompact, let shortcut = self.shortcutDisplay(for: selection) {
-            Text(shortcut)
-                .font(.fluidSystem(size: 9, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.58))
+            FluidKeycap(text: shortcut)
                 .lineLimit(1)
                 .truncationMode(.middle)
-                .frame(maxWidth: 82)
-                .padding(.horizontal, 5)
-                .padding(.vertical, 2)
-                .background(
-                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        .fill(Color.white.opacity(0.08))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        .stroke(Color.white.opacity(0.12), lineWidth: 1)
-                )
+                .frame(maxWidth: 92)
         }
     }
 
@@ -2039,7 +1977,7 @@ private struct BottomOverlayPromptMenuView: View {
             }
 
             if self.promptMode.normalized == .dictate {
-                Divider()
+                FluidHairline()
                     .padding(.vertical, self.isCompact ? 2 : 4)
             }
 
@@ -2127,31 +2065,8 @@ private struct BottomOverlayActionsMenuView: View {
     }
 
     private func rowBackground(isSelected: Bool, rowID: String) -> some View {
-        let isHovered = self.hoveredRowID == rowID
-        let fillColor: Color
-        if isSelected {
-            fillColor = Color.white.opacity(0.28)
-        } else if isHovered {
-            fillColor = Color.white.opacity(0.20)
-        } else {
-            fillColor = Color.clear
-        }
-
-        let strokeColor: Color
-        if isSelected {
-            strokeColor = Color.white.opacity(0.38)
-        } else if isHovered {
-            strokeColor = Color.white.opacity(0.24)
-        } else {
-            strokeColor = Color.clear
-        }
-
-        return RoundedRectangle(cornerRadius: 7)
-            .fill(fillColor)
-            .overlay(
-                RoundedRectangle(cornerRadius: 7)
-                    .stroke(strokeColor, lineWidth: 1)
-            )
+        RoundedRectangle(cornerRadius: 8, style: .continuous)
+            .fill(FluidInteractionVisuals.fill(AppTheme.dark.palette, isSelected: isSelected, isHovered: self.hoveredRowID == rowID))
     }
 
     private func actionRow(
@@ -2202,9 +2117,7 @@ private struct BottomOverlayActionsMenuView: View {
                     .font(.fluidSystem(size: 14, weight: .semibold))
                 Spacer()
                 if !shortcut.isEmpty {
-                    Text(shortcut)
-                        .font(.fluidSystem(size: 11, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.7))
+                    FluidKeycap(text: shortcut)
                 }
                 if isSelected {
                     Image(systemName: "checkmark")
@@ -2234,7 +2147,7 @@ private struct BottomOverlayActionsMenuView: View {
             self.modeRow("Edit", mode: .edit, rowID: "mode_edit")
             self.modeRow("Command", mode: .command, rowID: "mode_command")
 
-            Divider()
+            FluidHairline()
                 .padding(.vertical, 4)
 
             Text("ACTIONS")
@@ -2463,8 +2376,6 @@ struct BottomOverlayView: View {
     @State private var compactHoverRevision = 0
     @State private var isHoveringActionsChip = false
     @State private var isHoveringSettingsChip = false
-    @State private var modeSelectorFrameInScreen: CGRect = .zero
-    @State private var modeSelectorWindow: NSWindow?
     @State private var promptSelectorFrameInScreen: CGRect = .zero
     @State private var promptSelectorWindow: NSWindow?
     @State private var actionsSelectorFrameInScreen: CGRect = .zero
@@ -2669,10 +2580,12 @@ struct BottomOverlayView: View {
         }
     }
 
+    private var sendIndicatorState: SpokenSendIndicatorState {
+        self.contentState.sendIndicatorState(spokenSendEnabled: self.settings.spokenSendEnabled)
+    }
+
     private var showsSpokenSendIndicator: Bool {
-        self.contentState.mode == .dictation &&
-            self.settings.spokenSendEnabled &&
-            self.contentState.spokenSendIndicatorState.isVisible
+        self.sendIndicatorState.isVisible
     }
 
     private var spokenSendIndicatorSize: CGFloat {
@@ -3061,42 +2974,12 @@ struct BottomOverlayView: View {
         )
     }
 
-    private func requestModeSwitch(_ mode: OverlayMode) {
-        guard !self.contentState.isProcessing else { return }
-        self.contentState.onOverlayModeSwitchRequested?(mode)
-        BottomOverlayModeMenuController.shared.hide()
-    }
-
     private func closeModeMenu() {
         BottomOverlayModeMenuController.shared.hide()
     }
 
     private func closeActionsMenu() {
         BottomOverlayActionsMenuController.shared.hide()
-    }
-
-    private func handleModeSelectorHover(_ hovering: Bool) {
-        guard !self.contentState.isProcessing else {
-            self.closeModeMenu()
-            return
-        }
-        BottomOverlayModeMenuController.shared.selectorHoverChanged(hovering)
-    }
-
-    private func handleModeSelectorFrameChange(_ frameInScreen: CGRect, window: NSWindow?) {
-        self.modeSelectorFrameInScreen = frameInScreen
-        self.modeSelectorWindow = window
-        guard self.layout.showsTopControls, !self.contentState.isProcessing else {
-            BottomOverlayModeMenuController.shared.hide()
-            return
-        }
-
-        BottomOverlayModeMenuController.shared.updateAnchor(
-            selectorFrameInScreen: frameInScreen,
-            parentWindow: window,
-            maxWidth: self.promptSelectorMaxWidth,
-            menuGap: self.promptMenuGap
-        )
     }
 
     private func handleActionsSelectorHover(_ hovering: Bool) {
@@ -3125,55 +3008,6 @@ struct BottomOverlayView: View {
         )
     }
 
-    private var modeSelectorTrigger: some View {
-        HStack(spacing: 5) {
-            if !self.isCompactControls {
-                Text("Mode:")
-                    .font(.fluidSystem(size: self.promptSelectorFontSize, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.5))
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-            }
-            Text(self.modeLabel)
-                .font(.fluidSystem(size: self.promptSelectorFontSize, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.75))
-                .lineLimit(1)
-            Image(systemName: "chevron.up")
-                .font(.fluidSystem(size: max(self.promptSelectorFontSize - 1, 8), weight: .semibold))
-                .foregroundStyle(.white.opacity(0.45))
-        }
-        .fixedSize(horizontal: true, vertical: false)
-        .padding(.horizontal, 8)
-        .padding(.vertical, self.promptSelectorVerticalPadding)
-        .fluidDropdownSurface(cornerRadius: self.promptSelectorCornerRadius)
-    }
-
-    private var modeSelectorView: some View {
-        self.modeSelectorTrigger
-            .background(
-                PromptSelectorAnchorReader { frameInScreen, window in
-                    self.handleModeSelectorFrameChange(frameInScreen, window: window)
-                }
-                .allowsHitTesting(false)
-            )
-            .contentShape(Rectangle())
-            .onHover { hovering in
-                self.isHoveringModeChip = hovering && !self.contentState.isProcessing
-            }
-            .onTapGesture {
-                guard self.layout.showsTopControls, !self.contentState.isProcessing else { return }
-                self.closePromptMenu()
-                self.closeActionsMenu()
-                BottomOverlayModeMenuController.shared.updateAnchor(
-                    selectorFrameInScreen: self.modeSelectorFrameInScreen,
-                    parentWindow: self.modeSelectorWindow,
-                    maxWidth: self.promptSelectorMaxWidth,
-                    menuGap: self.promptMenuGap
-                )
-                BottomOverlayModeMenuController.shared.toggleFromTap()
-            }
-    }
-
     private var promptSelectorTrigger: some View {
         HStack(spacing: self.layout.showsTopControls ? 7 : 5) {
             Text(self.promptSelectorDisplayLabel)
@@ -3198,7 +3032,6 @@ struct BottomOverlayView: View {
         }
         .padding(.horizontal, 7)
         .padding(.vertical, self.promptSelectorVerticalPadding)
-        .frame(width: self.promptSelectorTriggerMaxWidth, alignment: .trailing)
         .fluidDropdownSurface(cornerRadius: self.promptSelectorCornerRadius, appearance: .inline)
         .contentShape(Rectangle())
         .help(self.selectedPromptLabel)
@@ -3231,6 +3064,8 @@ struct BottomOverlayView: View {
         .buttonStyle(.plain)
         .disabled(!self.isPromptSelectableMode || self.contentState.isProcessing)
         .opacity(self.isPromptSelectableMode ? 1 : 0.6)
+        // Reserves the slot without stretching the button or its hover fill.
+        .frame(width: self.promptSelectorTriggerMaxWidth, alignment: .trailing)
     }
 
     private var actionsSelectorTrigger: some View {
@@ -3324,40 +3159,26 @@ struct BottomOverlayView: View {
         .help("Open Preferences")
     }
 
-    private func failureIconButton(systemName: String, help: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: systemName)
-                .font(.fluidSystem(size: max(self.layout.transFontSize - 1, 10), weight: .semibold))
-                .foregroundStyle(.white.opacity(0.86))
-                .frame(width: 20, height: 20)
-                .background(
-                    Circle()
-                        .fill(Color.white.opacity(0.12))
-                )
-        }
-        .buttonStyle(.plain)
-        .help(help)
-    }
-
     private var aiProcessingFailureView: some View {
         HStack(spacing: 8) {
             Text(self.contentState.aiProcessingFailureMessage)
                 .font(.fluidSystem(size: self.layout.transFontSize, weight: .semibold))
-                .foregroundStyle(
-                    self.contentState.canRetryAIProcessingFailure
-                        ? Color.white.opacity(0.9)
-                        : Color.orange.opacity(0.9)
-                )
+                .foregroundStyle(.white.opacity(0.9))
                 .lineLimit(1)
                 .truncationMode(.tail)
 
             Spacer(minLength: 4)
 
             if self.contentState.canRetryAIProcessingFailure {
-                self.failureIconButton(systemName: "arrow.clockwise", help: "Try again") {
+                Button {
                     self.contentState.clearAIProcessingFailure()
                     self.contentState.onReprocessLastRequested?()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
                 }
+                .fluidAction(size: .icon, quiet: true)
+                .help("Try again")
+                .accessibilityLabel("Try again")
             }
 
             if let download = self.contentState.aiProcessingFailureDownloadAction {
@@ -3366,12 +3187,10 @@ struct BottomOverlayView: View {
                     NotchOverlayManager.shared.hide()
                     download()
                 }
-                .font(.fluidSystem(size: self.layout.transFontSize, weight: .bold))
-                .foregroundStyle(Color.white.opacity(0.9))
-                .buttonStyle(.plain)
+                .fluidAction()
             }
 
-            self.failureIconButton(systemName: "xmark", help: "Dismiss") {
+            FluidCloseButton(title: "Dismiss") {
                 self.contentState.clearAIProcessingFailure()
                 NotchOverlayManager.shared.hide()
             }
@@ -3408,9 +3227,11 @@ struct BottomOverlayView: View {
         HStack(spacing: self.isPillSize ? 4 : 8) {
             if self.showsSpokenSendIndicator {
                 SpokenSendIndicatorView(
-                    state: self.contentState.spokenSendIndicatorState,
+                    state: self.sendIndicatorState,
                     color: self.modeColor,
-                    size: self.isPillSize ? 14 : self.spokenSendIndicatorSize
+                    size: self.isPillSize ? 14 : self.spokenSendIndicatorSize,
+                    countdownDuration: self.contentState.spokenSendCountdownDuration,
+                    countdownStartedAt: self.contentState.spokenSendCountdownStartedAt
                 )
                 .id(self.contentState.spokenSendCountdownID)
                 .transition(.scale(scale: 0.8).combined(with: .opacity))
@@ -3420,7 +3241,7 @@ struct BottomOverlayView: View {
         }
         .animation(
             self.reduceMotion ? nil : .easeOut(duration: 0.14),
-            value: self.contentState.spokenSendIndicatorState
+            value: self.sendIndicatorState
         )
     }
 

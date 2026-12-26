@@ -30,12 +30,7 @@ final class DictionaryVoiceSpellingLearner {
         isEnabled: @escaping @MainActor () -> Bool = { SettingsStore.shared.automaticDictionaryLearningEnabled },
         canWrite: @escaping @MainActor () -> Bool = { !AppServices.shared.asr.isRunningOrStarting },
         load: @escaping @MainActor () -> [SettingsStore.CustomDictionaryEntry] = { SettingsStore.shared.customDictionaryEntries },
-        save: @escaping @MainActor ([SettingsStore.CustomDictionaryEntry]) -> Void = {
-            SettingsStore.shared.customDictionaryEntries = $0
-            // The text layer caches compiled rules; without this the learned spelling would not apply yet.
-            // No vocabulary notification: that would restart the speech engine for a text-only change.
-            ASRService.invalidateDictionaryCache()
-        }
+        save: @escaping @MainActor ([SettingsStore.CustomDictionaryEntry]) -> Void = { SettingsStore.shared.customDictionaryEntries = $0 }
     ) {
         self.window = window
         self.isEnabled = isEnabled
@@ -44,7 +39,9 @@ final class DictionaryVoiceSpellingLearner {
         self.save = save
     }
 
-    var pendingCount: Int { self.pending.count }
+    var pendingCount: Int {
+        self.pending.count
+    }
 
     /// Called once the dictation has been delivered where its edits can be observed.
     func propose(_ spellings: [DictionaryVoiceSpelling], recordingID: UUID? = nil) {
@@ -99,7 +96,7 @@ final class DictionaryVoiceSpellingLearner {
         var entries = self.load()
         // The word may have been deleted or renamed meanwhile; only add to the same word.
         guard let entryIndex = entries.firstIndex(where: {
-            $0.id == spelling.entryID && $0.replacement.caseInsensitiveCompare(spelling.label) == .orderedSame
+            $0.id == spelling.entryID && !$0.caseSensitive && $0.replacement.caseInsensitiveCompare(spelling.label) == .orderedSame
         }) else { return }
         let trigger = spelling.spelling.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters)).lowercased()
         let existing = entries[entryIndex].triggers.map(DictionaryAudioSpan.normalized)

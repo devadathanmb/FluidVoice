@@ -4,7 +4,7 @@ struct OnboardingTryoutStepView: View {
     @Binding var finalText: String
 
     let language: VoiceEngineLanguage
-    let shortcutDisplay: String
+    let shortcuts: [String]
     let isReady: Bool
     let isRunning: Bool
     let isRecordingShortcut: Bool
@@ -14,7 +14,6 @@ struct OnboardingTryoutStepView: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.theme) private var theme
-    @State private var isChangeHovered = false
     @FocusState private var isEditorFocused: Bool
     @State private var isShortcutKeyPressed = false
     @State private var isShortcutGlowActive = false
@@ -23,7 +22,7 @@ struct OnboardingTryoutStepView: View {
     init(
         finalText: Binding<String>,
         language: VoiceEngineLanguage,
-        shortcutDisplay: String,
+        shortcuts: [String],
         isReady: Bool,
         isRunning: Bool,
         isRecordingShortcut: Bool,
@@ -33,7 +32,7 @@ struct OnboardingTryoutStepView: View {
     ) {
         self._finalText = finalText
         self.language = language
-        self.shortcutDisplay = shortcutDisplay
+        self.shortcuts = shortcuts
         self.isReady = isReady
         self.isRunning = isRunning
         self.isRecordingShortcut = isRecordingShortcut
@@ -166,21 +165,22 @@ struct OnboardingTryoutStepView: View {
                 Spacer()
                 self.changeShortcutButton
             }
-            .frame(height: 0)
-            .offset(y: 8)
 
-            self.shortcutVisual
-                .padding(.top, 10)
+            OnboardingShortcutKeycaps(
+                shortcuts: self.shortcuts,
+                isPressed: self.isShortcutKeyPressed,
+                isListening: self.isShortcutGlowActive
+            )
 
-            self.actionHintRow
+            if !self.shortcuts.isEmpty {
+                self.actionHintRow
+            }
 
             if let shortcutRecordingMessage,
                self.isRecordingShortcut,
                !shortcutRecordingMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             {
-                Label(shortcutRecordingMessage, systemImage: "exclamationmark.triangle.fill")
-                    .font(self.theme.typography.captionSmall)
-                    .foregroundStyle(Color.orange.opacity(0.92))
+                FluidWarningLabel(shortcutRecordingMessage)
                     .lineLimit(1)
                     .minimumScaleFactor(0.82)
             }
@@ -201,55 +201,13 @@ struct OnboardingTryoutStepView: View {
                     )
                 )
         )
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("Dictation shortcut \(self.shortcutDisplay). Press once to start. Press again to stop.")
     }
 
     private var changeShortcutButton: some View {
-        let shape = Capsule()
-        let isEnabled = !self.isRunning
-        let title = self.isRecordingShortcut ? "Cancel" : "Change"
-        let fillOpacity = isEnabled ? (self.isChangeHovered ? 0.11 : 0.07) : 0.045
-        let foregroundOpacity = isEnabled ? (self.isChangeHovered ? 0.94 : 0.78) : 0.42
-        let ringOpacity = self.isChangeHovered && isEnabled ? 0.50 : 0
-
-        return Button {
-            self.onToggleShortcut()
-        } label: {
-            Text(title)
-                .font(self.theme.typography.captionStrong)
-                .foregroundStyle(.white.opacity(foregroundOpacity))
-                .lineLimit(1)
-                .minimumScaleFactor(0.72)
-                .frame(width: 72, height: 32)
-                .background(
-                    shape
-                        .fill(Color.white.opacity(fillOpacity))
-                        .overlay(shape.stroke(self.isChangeHovered && isEnabled ? FluidOnboardingLandingColors.blue.opacity(0.30) : Color.white.opacity(0.07), lineWidth: 1))
-                        .overlay(
-                            shape
-                                .stroke(FluidOnboardingLandingColors.blue.opacity(ringOpacity), lineWidth: self.isChangeHovered && isEnabled ? 1.4 : 1)
-                                .padding(-2)
-                        )
-                        .shadow(color: FluidOnboardingLandingColors.blue.opacity(self.isChangeHovered && isEnabled ? 0.08 : 0), radius: 16, x: 0, y: 6)
-                )
-                .contentShape(shape)
-        }
-        .buttonStyle(.plain)
-        .focusable(false)
-        .contentShape(shape)
-        .disabled(!isEnabled)
-        .onHover { isHovered in
-            self.setChangeHovered(isHovered && isEnabled)
-        }
-    }
-
-    private var shortcutVisual: some View {
-        HStack(spacing: 14) {
-            self.sideKeyBox()
-            self.shortcutKeycap(self.shortcutDisplay)
-            self.sideKeyBox()
-        }
+        Button(self.isRecordingShortcut ? "Cancel" : "Change", action: self.onToggleShortcut)
+            .fluidAction()
+            .focusable(false)
+            .disabled(self.isRunning)
     }
 
     private var actionHintRow: some View {
@@ -281,6 +239,7 @@ struct OnboardingTryoutStepView: View {
 
             ZStack(alignment: .topLeading) {
                 TextEditor(text: self.$finalText)
+                    .fluidSmallScrollbars()
                     .font(self.theme.typography.bodyStrong)
                     .foregroundStyle(.white)
                     .frame(height: 108)
@@ -314,29 +273,6 @@ struct OnboardingTryoutStepView: View {
         .padding(.top, 4)
     }
 
-    private func sideKeyBox() -> some View {
-        RoundedRectangle(cornerRadius: 8, style: .continuous)
-            .fill(
-                LinearGradient(
-                    colors: [
-                        Color.white.opacity(0.055),
-                        Color.white.opacity(0.020),
-                    ],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(Color.white.opacity(0.08), lineWidth: 1)
-            )
-            .frame(width: 88, height: 66)
-    }
-
-    private func shortcutKeycap(_ text: String) -> some View {
-        OnboardingShortcutKeycap(text: text, isPressed: self.isShortcutKeyPressed, isListening: self.isShortcutGlowActive)
-    }
-
     private func examplePill(_ text: String) -> some View {
         Text(text)
             .font(self.theme.typography.captionStrong)
@@ -354,17 +290,6 @@ struct OnboardingTryoutStepView: View {
                             .stroke(FluidOnboardingLandingColors.blue.opacity(0.16), lineWidth: 1)
                     )
             )
-    }
-
-    private func setChangeHovered(_ isHovered: Bool) {
-        guard self.isChangeHovered != isHovered else { return }
-        if self.reduceMotion {
-            self.isChangeHovered = isHovered
-        } else {
-            withAnimation(.easeOut(duration: 0.14)) {
-                self.isChangeHovered = isHovered
-            }
-        }
     }
 
     private func animateShortcutKeyToggle(to isListening: Bool) {

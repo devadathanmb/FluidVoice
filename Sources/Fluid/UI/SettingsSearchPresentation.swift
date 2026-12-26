@@ -102,8 +102,10 @@ private struct SettingsSearchAnchor: NSViewRepresentable {
 private struct SettingsSearchTargetModifier: ViewModifier {
     let target: SettingsSearchTarget
 
+    @Environment(\.theme) private var theme
     @Environment(\.accessibilityReduceMotion) private var accessibilityReduceMotion
     @Environment(\.settingsSearchPresentation) private var presentation
+    @Environment(\.isInsideFluidSettingsGroup) private var isInsideGroup
 
     private var isMatched: Bool {
         self.presentation?.matchedTargets.contains(self.target) == true
@@ -113,14 +115,19 @@ private struct SettingsSearchTargetModifier: ViewModifier {
         self.presentation?.primaryTarget == self.target
     }
 
+    /// A row on a group's card fills its own bounds; anything else gets a ring just outside it.
+    private var showsRing: Bool {
+        self.isMatched && !self.isInsideGroup
+    }
+
     func body(content: Content) -> some View {
         content
             .background {
                 ZStack {
                     if self.isMatched {
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(Color.accentColor.opacity(self.isPrimary ? 0.12 : 0.07))
-                            .padding(-6)
+                        RoundedRectangle(cornerRadius: self.isInsideGroup ? 0 : 8, style: .continuous)
+                            .fill(self.theme.look.text.opacity(self.isPrimary ? 0.08 : 0.04))
+                            .padding(self.isInsideGroup ? 0 : -6)
                     }
 
                     if let presentation {
@@ -132,10 +139,10 @@ private struct SettingsSearchTargetModifier: ViewModifier {
                 }
             }
             .overlay {
-                if self.isMatched {
+                if self.showsRing {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .stroke(
-                            Color.accentColor.opacity(self.isPrimary ? 0.72 : 0.38),
+                            self.theme.look.text.opacity(self.isPrimary ? 0.6 : 0.3),
                             lineWidth: self.isPrimary ? 1.5 : 1
                         )
                         .padding(-6)
@@ -156,13 +163,16 @@ extension View {
     }
 }
 
-private final class SettingsPersistentScroller: NSScroller {
+final class SettingsPersistentScroller: NSScroller {
+    /// Pinned settings above the scroll view share its document column.
+    static let gutterWidth = NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy)
+
     override static var isCompatibleWithOverlayScrollers: Bool {
         false
     }
 }
 
-struct SettingsPersistentScrollView<Content: View>: NSViewRepresentable {
+struct SettingsPersistentScrollView<Content: View>: View {
     private let theme: AppTheme
     private let colorScheme: ColorScheme
     private let searchScrollCoordinator: SettingsSearchScrollCoordinator
@@ -186,13 +196,32 @@ struct SettingsPersistentScrollView<Content: View>: NSViewRepresentable {
         self.content = content()
     }
 
-    private var hostedContent: AnyView {
-        AnyView(
-            self.content
-                .appTheme(self.theme)
-                .environment(\.colorScheme, self.colorScheme)
-        )
+    var body: some View {
+        GeometryReader { viewport in
+            // AppKit asks the document for its ideal height without proposing a width.
+            // Give SwiftUI the real column width so wrapped rows are counted at their full height.
+            let width = max(0, viewport.size.width - SettingsPersistentScroller.gutterWidth)
+            SettingsScrollHost(
+                hostedContent: AnyView(
+                    self.content
+                        .frame(width: width, alignment: .topLeading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .appTheme(self.theme)
+                        .environment(\.colorScheme, self.colorScheme)
+                ),
+                searchScrollCoordinator: self.searchScrollCoordinator,
+                searchScrollTarget: self.searchScrollTarget,
+                searchScrollRequest: self.searchScrollRequest
+            )
+        }
     }
+}
+
+private struct SettingsScrollHost: NSViewRepresentable {
+    let hostedContent: AnyView
+    let searchScrollCoordinator: SettingsSearchScrollCoordinator
+    let searchScrollTarget: SettingsSearchTarget?
+    let searchScrollRequest: Int
 
     func makeNSView(context _: Context) -> NSScrollView {
         let scrollView = NSScrollView()

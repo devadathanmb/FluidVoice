@@ -7,7 +7,7 @@ import UniformTypeIdentifiers
 
 @MainActor
 final class AIEnhancementSettingsViewModel: ObservableObject {
-    // Explicitly nonisolated: on macOS 15.4+ the synthesized main-actor deinit can abort until the OS runtime has the fix (swiftlang/swift#88036).
+    /// Explicitly nonisolated: on macOS 15.4+ the synthesized main-actor deinit can abort until the OS runtime has the fix (swiftlang/swift#88036).
     nonisolated deinit {}
 
     private let modelVerifications = ProviderModelVerificationStore()
@@ -71,7 +71,6 @@ final class AIEnhancementSettingsViewModel: ObservableObject {
     // UI State
     @Published var showHelp: Bool = false
     @Published var showingSaveProvider: Bool = false
-    @Published var showAPIKeyEditor: Bool = false
     @Published var showingEditProvider: Bool = false
 
     // Provider Form State
@@ -133,6 +132,8 @@ final class AIEnhancementSettingsViewModel: ObservableObject {
     @Published var pendingDeletePromptName: String = ""
 
     private var newPromptShortcutCancellable: AnyCancellable?
+    private var settingsReloadCancellables = Set<AnyCancellable>()
+    private var needsSettingsReload = true
 
     init(settings: SettingsStore, menuBarManager: MenuBarManager, promptTest: DictationPromptTestCoordinator) {
         self.settings = settings
@@ -140,6 +141,13 @@ final class AIEnhancementSettingsViewModel: ObservableObject {
         self.promptTest = promptTest
         self.openAIBaseURL = ""
         self.selectedProviderID = settings.selectedProviderID
+
+        settings.objectWillChange
+            .sink { [weak self] _ in self?.needsSettingsReload = true }
+            .store(in: &self.settingsReloadCancellables)
+        NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
+            .sink { [weak self] _ in self?.needsSettingsReload = true }
+            .store(in: &self.settingsReloadCancellables)
 
         self.newPromptShortcutCancellable = NotificationCenter.default
             .publisher(for: .newPromptShortcutRecorded)
@@ -153,9 +161,15 @@ final class AIEnhancementSettingsViewModel: ObservableObject {
             }
     }
 
-    func onAppear() {
+    /// Returns whether settings were reloaded. Reloading republishes every field and redraws the page.
+    @discardableResult
+    func onAppear() -> Bool {
         self.appear = true
+        guard self.needsSettingsReload else { return false }
         self.loadSettings()
+        // Loading can normalize stored values, which reports a change of its own.
+        self.needsSettingsReload = false
+        return true
     }
 
     // MARK: - Load Settings
@@ -376,8 +390,8 @@ final class AIEnhancementSettingsViewModel: ObservableObject {
         let configuredModelID = PrivateAIIntegrationService.configuredModelID
         let fingerprint = self.privateAIFingerprint(for: currentModel.id)
 
-        // Navigation may expose another settings owner while verification is awaiting the runtime.
-        // Do not publish an old verification into a newly selected model/backend configuration.
+        /// Navigation may expose another settings owner while verification is awaiting the runtime.
+        /// Do not publish an old verification into a newly selected model/backend configuration.
         func configurationIsCurrent() -> Bool {
             PrivateAIIntegrationService.configuredModelID == configuredModelID
                 && self.privateAIFingerprint(for: currentModel.id) == fingerprint
@@ -667,12 +681,6 @@ final class AIEnhancementSettingsViewModel: ObservableObject {
         var errorDescription: String? {
             "Saved API key could not be read back from Keychain."
         }
-    }
-
-    func handleAPIKeyButtonTapped() {
-        guard self.ensureKeychainAccessForAPIKeyEdit() else { return }
-        self.newProviderApiKey = self.providerAPIKey(for: self.selectedProviderID)
-        self.showAPIKeyEditor = true
     }
 
     @discardableResult
@@ -1223,31 +1231,6 @@ final class AIEnhancementSettingsViewModel: ObservableObject {
         }
         self.clearEditProviderDraft()
         self.invalidateVerification(for: self.selectedProviderID)
-    }
-
-    func deleteSelectedModel() {
-        let key = self.providerKey(for: self.selectedProviderID)
-        var list = self.availableModelsByProvider[key] ?? self.availableModels
-        list.removeAll { $0 == self.selectedModel }
-        if list.isEmpty { list = ModelRepository.shared.defaultModels(for: key) }
-        self.availableModelsByProvider[key] = list
-        self.settings.availableModelsByProvider = self.availableModelsByProvider
-
-        if let providerIndex = savedProviders.firstIndex(where: { $0.id == selectedProviderID }) {
-            let updatedProvider = SettingsStore.SavedProvider(
-                id: self.savedProviders[providerIndex].id,
-                name: self.savedProviders[providerIndex].name,
-                baseURL: self.savedProviders[providerIndex].baseURL,
-                models: list
-            )
-            self.savedProviders[providerIndex] = updatedProvider
-            self.saveSavedProviders()
-        }
-
-        self.availableModels = list
-        self.selectedModel = list.first ?? ""
-        self.selectedModelByProvider[key] = self.selectedModel
-        self.settings.selectedModelByProvider = self.selectedModelByProvider
     }
 
     func fetchModelsForCurrentProvider() async {
@@ -2044,13 +2027,8 @@ final class AIEnhancementSettingsViewModel: ObservableObject {
 
     func selectPrivateAIPromptIfAvailable() {
         guard self.isPrivateAIPromptAvailable() else { return }
+        // The custom style scope is shared with the other shortcut. Keep it even for an empty list.
         self.settings.setDictationPromptSelection(.privateAI)
-        // "Only in listed apps" with an empty list would silently keep every app on Basic.
-        if self.settings.promptRoutingScope(for: .dictate) == .selectedAppsOnly,
-           self.settings.appPromptBindings(for: .dictate).isEmpty
-        {
-            self.settings.setPromptRoutingScope(.allApps, for: .dictate)
-        }
         self.refreshPromptSelectionState()
     }
 

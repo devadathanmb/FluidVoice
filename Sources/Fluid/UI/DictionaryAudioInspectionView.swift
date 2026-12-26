@@ -84,7 +84,7 @@ struct DictionaryAudioInspectionView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("Recording \(index + 1)").font(self.theme.typography.caption)
                         Text(self.comparing ? "…" : self.scoreText(index))
-                            .font(self.theme.typography.bodyStrong).monospacedDigit()
+                            .font(self.theme.typography.bodyStrong).fluidMonospacedDigit()
                             .foregroundStyle(self.theme.palette.accent)
                     }
                 }
@@ -99,20 +99,20 @@ struct DictionaryAudioInspectionView: View {
                     playbackID: "test"
                 )
             }
-            Divider()
+            FluidHairline()
             Text("Your training recordings").font(self.theme.typography.bodyStrong)
             if let onRecordMore = self.onRecordMore {
                 Button("Record new examples") {
                     self.playback.stop()
                     onRecordMore()
-                }.fluidGlassAction()
+                }.fluidAction()
             }
             Text("Play each original or the exact section used for its saved embedding.")
                 .font(self.theme.typography.caption).foregroundStyle(self.theme.palette.secondaryText)
                 .fixedSize(horizontal: false, vertical: true)
             ForEach(self.enrollments.indices, id: \.self) { index in
                 self.referenceRow(index)
-                if index < self.enrollments.count - 1 { Divider() }
+                if index < self.enrollments.count - 1 { FluidHairline() }
             }
             Text("A higher similarity score does not mean a cleaner recording. Extra context can raise it. Listen to the cuts before changing how matching works.")
                 .font(self.theme.typography.caption).foregroundStyle(self.theme.palette.secondaryText)
@@ -128,13 +128,13 @@ struct DictionaryAudioInspectionView: View {
                 Text("Keep audio with new training examples").font(self.theme.typography.bodySmall)
                 Spacer(minLength: self.theme.metrics.spacing.md)
                 Toggle("Keep audio with new training examples", isOn: self.$retainTrainingAudio)
-                    .labelsHidden().toggleStyle(.switch).controlSize(.small)
+                    .labelsHidden().fluidSwitch()
             }
             Text("Stored locally with up to 10 examples per word, up to 15 seconds each. Turning this off affects future examples.")
                 .font(self.theme.typography.caption).foregroundStyle(self.theme.palette.secondaryText)
                 .fixedSize(horizontal: false, vertical: true)
             if let error = self.playback.error {
-                Text(error).font(self.theme.typography.caption).foregroundStyle(.red)
+                FluidWarningLabel(error)
             }
         }
         .disabled(self.recordingBusy)
@@ -191,7 +191,7 @@ struct DictionaryAudioInspectionView: View {
             HStack {
                 Text("Recording \(index + 1)").font(self.theme.typography.bodyStrong)
                 Spacer()
-                Text(self.comparing ? "…" : self.scoreText(index)).monospacedDigit()
+                Text(self.comparing ? "…" : self.scoreText(index)).fluidMonospacedDigit()
                     .font(self.theme.typography.bodyStrong).foregroundStyle(self.theme.palette.accent)
             }
             if let audio = self.references[index] {
@@ -201,11 +201,11 @@ struct DictionaryAudioInspectionView: View {
                     HStack(spacing: self.theme.metrics.spacing.sm) {
                         Button(self.playback.playing == "original-\(index)" ? "Stop" : "Play original") {
                             self.playback.play(audio, cut: nil, id: "original-\(index)")
-                        }.fluidGlassAction()
+                        }.fluidAction()
                         Button(self.playback.playing == "trained-\(index)" ? "Stop" : self.editedReferences.contains(index) ? "Play edited cut" : "Play trained cut") {
                             let cut = self.editedReferences.contains(index) ? self.referenceCuts[index] : DictionaryAudioCut(start: audio.selectedStart, end: audio.selectedEnd)
                             self.playback.play(audio, cut: cut, id: "trained-\(index)")
-                        }.fluidGlassAction()
+                        }.fluidAction()
                     }
                 }
                 DisclosureGroup("Inspect this training cut") {
@@ -229,11 +229,13 @@ struct DictionaryAudioInspectionView: View {
                 }
                 .disclosureGroupStyle(FluidDisclosureGroupStyle())
             } else {
-                Text(self.loadingReferences && self.enrollments[index].inspectionID != nil ? "Loading audio…" : self.loadErrors.contains(index)
-                    ? "Saved audio couldn't be loaded. Its stored embedding is still compared."
-                    : "Audio wasn't saved for this older example. Record a new example to hear it; its stored embedding is still compared.")
-                    .font(self.theme.typography.caption).foregroundStyle(self.theme.palette.secondaryText)
-                    .fixedSize(horizontal: false, vertical: true)
+                Text(
+                    self.loadingReferences && self.enrollments[index].inspectionID != nil ? "Loading audio…" : self.loadErrors.contains(index)
+                        ? "Saved audio couldn't be loaded. Its stored embedding is still compared."
+                        : "Audio wasn't saved for this older example. Record a new example to hear it; its stored embedding is still compared."
+                )
+                .font(self.theme.typography.caption).foregroundStyle(self.theme.palette.secondaryText)
+                .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -261,7 +263,7 @@ private struct DictionaryAudioCutView: View {
             HStack {
                 Text(self.title).font(self.theme.typography.bodyStrong)
                 Spacer()
-                Text(String(format: "%.2f s", self.audio.duration)).font(self.theme.typography.caption).monospacedDigit()
+                Text(String(format: "%.2f s", self.audio.duration)).font(self.theme.typography.caption).fluidMonospacedDigit()
             }
             Canvas { context, size in
                 let duration = max(0.08, self.audio.duration)
@@ -283,11 +285,11 @@ private struct DictionaryAudioCutView: View {
                 HStack(spacing: self.theme.metrics.spacing.sm) {
                     Button(self.playback.playing == self.playbackID + "full" ? "Stop" : "Play full") {
                         self.playback.play(self.audio, cut: nil, id: self.playbackID + "full")
-                    }.fluidGlassAction()
+                    }.fluidAction()
                     Button(self.playback.playing == self.playbackID + "cut" ? "Stop" : "Play cut") {
                         self.playback.play(self.audio, cut: self.cut, id: self.playbackID + "cut")
-                    }.fluidGlassAction()
-                    Button("Reset") { self.cut = self.initialCut }.fluidGlassAction()
+                    }.fluidAction()
+                    Button("Reset") { self.cut = self.initialCut }.fluidAction()
                 }
             }
             if let metrics = self.metrics {
@@ -296,7 +298,7 @@ private struct DictionaryAudioCutView: View {
                 Button("Try quiet-edge trim") {
                     if let suggested = metrics.suggested { self.cut = suggested }
                 }
-                .fluidGlassAction()
+                .fluidAction()
                 .disabled(metrics.suggested == nil || metrics.suggested == self.cut)
             }
             Text("Quiet means below −45 dBFS; faint speech can also be quiet. No noise removal is applied.")
@@ -327,8 +329,9 @@ private struct DictionaryAudioCutView: View {
         HStack(spacing: self.theme.metrics.spacing.sm) {
             Text(title).frame(width: 34, alignment: .leading)
             Slider(value: value, in: 0...max(0.08, self.audio.duration), step: 0.08)
+                .fluidSlider()
                 .accessibilityLabel("\(self.title) \(title.lowercased())")
-            Text(String(format: "%.2f s", value.wrappedValue)).monospacedDigit().frame(width: 56, alignment: .trailing)
+            Text(String(format: "%.2f s", value.wrappedValue)).fluidMonospacedDigit().frame(width: 56, alignment: .trailing)
         }
         .font(self.theme.typography.caption)
     }

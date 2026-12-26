@@ -10,8 +10,8 @@ struct DictationMutedIndicator: View {
                 Text("Muted")
             }
         }
-        .font(.system(size: 12, weight: .semibold))
-        .foregroundStyle(.orange)
+        .font(.fluidSystem(size: 12, weight: .semibold))
+        .foregroundStyle(.white.opacity(0.92))
         .fixedSize()
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Dictation muted. Release Space to resume.")

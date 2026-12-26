@@ -10,7 +10,7 @@ final nonisolated class MeetingAudioComparisonProbe: @unchecked Sendable {
     static let requestLifetime: TimeInterval = 30 * 60
     static let maximumSeconds: TimeInterval = 300
 
-    enum Stage: String, CaseIterable, Codable, Sendable {
+    enum Stage: String, CaseIterable, Codable {
         case browser
         case microphoneInput = "microphone-before-aec"
         case microphoneOutput = "microphone-after-aec"
@@ -96,6 +96,7 @@ final nonisolated class MeetingAudioComparisonProbe: @unchecked Sendable {
         session: MeetingSession,
         directory: URL,
         maximumSeconds: TimeInterval = MeetingAudioComparisonProbe.maximumSeconds,
+        pauseGate: MeetingCapturePauseGate? = nil,
         uptime: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
         onUsefulComparison: @escaping @Sendable () -> Void = {}
     ) throws {
@@ -132,7 +133,8 @@ final nonisolated class MeetingAudioComparisonProbe: @unchecked Sendable {
                 sessionDirectory: directory.appendingPathComponent(stage.rawValue, isDirectory: true),
                 chunkDuration: 60,
                 eventHandler: { _ in },
-                pendingSlotLimit: 32
+                pendingSlotLimit: 32,
+                pauseGate: pauseGate
             )
         }
         self.writers = writers

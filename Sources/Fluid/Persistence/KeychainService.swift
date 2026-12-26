@@ -21,7 +21,7 @@ enum KeychainServiceError: Error, LocalizedError {
 /// Lightweight helper for storing provider API keys in the system Keychain.
 /// Keys are stored as generic passwords scoped to the FluidVoice service.
 final class KeychainService {
-    // Explicitly nonisolated: on macOS 15.4+ the synthesized main-actor deinit can abort until the OS runtime has the fix (swiftlang/swift#88036).
+    /// Explicitly nonisolated: on macOS 15.4+ the synthesized main-actor deinit can abort until the OS runtime has the fix (swiftlang/swift#88036).
     nonisolated deinit {}
 
     static let shared = KeychainService()
@@ -44,11 +44,6 @@ final class KeychainService {
     private let testingBackend: TestingBackend?
 
     private init() {
-        // The ASR baseline host must never touch credentials; any transitive
-        // `SettingsStore.shared` initialization reaches this stored-property singleton.
-        #if FLUID_ASR_BASELINE
-        fatalError("KeychainService is unavailable in the ASR baseline host")
-        #endif
         #if DEBUG
         // The XCTest host launches the full app. Reading the real item from a
         // differently signed test build makes macOS ask for the login password.

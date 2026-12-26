@@ -2,16 +2,22 @@ import SwiftUI
 
 /// Sample-quote extraction, kept separate from the view so it stays trivially testable.
 nonisolated enum MeetingAssignSpeakersQuoteSource {
+    /// Keeps the source paragraph so the sheet can play the quote's audio.
+    nonisolated struct Quote: Hashable {
+        let segmentID: MeetingTranscriptSegmentID
+        let text: String
+    }
+
     private static let maxQuoteLength = 180
 
     /// First two things a speaker actually said: final, non-echo, in time order.
-    static func sampleQuotes(for speakerID: SessionSpeakerID, in segments: [MeetingTranscriptSegment]) -> [String] {
+    static func sampleQuotes(for speakerID: SessionSpeakerID, in segments: [MeetingTranscriptSegment]) -> [Quote] {
         segments
             .filter { $0.speakerID == speakerID && !$0.isEcho && $0.status == .final }
             .sorted { $0.start.seconds < $1.start.seconds }
-            .compactMap { segment -> String? in
+            .compactMap { segment -> Quote? in
                 let trimmed = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                return trimmed.isEmpty ? nil : Self.truncated(trimmed)
+                return trimmed.isEmpty ? nil : Quote(segmentID: segment.id, text: Self.truncated(trimmed))
             }
             .prefix(2)
             .map { $0 }
@@ -60,10 +66,13 @@ struct MeetingAssignSpeakersSheet: View {
     }
 
     let speakers: [MeetingSessionSpeaker]
-    let quotesBySpeaker: [SessionSpeakerID: [String]]
+    let quotesBySpeaker: [SessionSpeakerID: [MeetingAssignSpeakersQuoteSource.Quote]]
+    /// Nil when the meeting's audio is deleted or not ready, so quotes show no play button.
+    let audioPlayback: (player: MeetingSegmentPlayback, sessionID: MeetingSessionID)?
     let tints: [SessionSpeakerID: Color]
     let accentColor: Color
     let focusedSpeakerID: SessionSpeakerID?
+    let session: MeetingSession?
     let onSave: (MeetingSpeakerEdits) async -> String?
     let onCancel: () -> Void
 
@@ -76,18 +85,22 @@ struct MeetingAssignSpeakersSheet: View {
 
     init(
         speakers: [MeetingSessionSpeaker],
-        quotesBySpeaker: [SessionSpeakerID: [String]],
+        quotesBySpeaker: [SessionSpeakerID: [MeetingAssignSpeakersQuoteSource.Quote]],
+        audioPlayback: (player: MeetingSegmentPlayback, sessionID: MeetingSessionID)? = nil,
         tints: [SessionSpeakerID: Color],
         accentColor: Color,
         focusedSpeakerID: SessionSpeakerID? = nil,
+        session: MeetingSession? = nil,
         onSave: @escaping (MeetingSpeakerEdits) async -> String?,
         onCancel: @escaping () -> Void
     ) {
         self.speakers = speakers
         self.quotesBySpeaker = quotesBySpeaker
+        self.audioPlayback = audioPlayback
         self.tints = tints
         self.accentColor = accentColor
         self.focusedSpeakerID = focusedSpeakerID
+        self.session = session
         self.onSave = onSave
         self.onCancel = onCancel
         self._edits = State(initialValue: MeetingSpeakerEdits(names: Dictionary(uniqueKeysWithValues: speakers.map { ($0.id, $0.displayName) })))
@@ -97,7 +110,7 @@ struct MeetingAssignSpeakersSheet: View {
         VStack(spacing: 0) {
             self.header
 
-            Divider()
+            FluidHairline()
 
             ScrollViewReader { proxy in
                 ScrollView {
@@ -111,40 +124,46 @@ struct MeetingAssignSpeakersSheet: View {
                 .onAppear {
                     guard let focusedSpeakerID = self.focusedSpeakerID else { return }
                     proxy.scrollTo(focusedSpeakerID, anchor: .center)
-                    self.focusedField = focusedSpeakerID
+                }
+                .task {
+                    // The pop-up's content appears before its window can take focus.
+                    await Task.yield()
+                    guard !Task.isCancelled else { return }
+                    self.focusedField = self.focusedSpeakerID
                 }
             }
 
+            if let audioPlayback = self.audioPlayback {
+                MeetingSamplePlaybackError(playback: audioPlayback.player)
+            }
+
             if let errorMessage {
-                Divider()
-                Label(errorMessage, systemImage: "exclamationmark.circle")
-                    .font(self.theme.typography.caption)
-                    .foregroundStyle(self.theme.palette.warning)
+                FluidHairline()
+                FluidWarningLabel(errorMessage)
                     .padding(.horizontal, self.theme.metrics.spacing.xl)
                     .padding(.vertical, self.theme.metrics.spacing.sm)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
 
-            Divider()
+            FluidHairline()
 
             FluidGlassControlGroup {
                 HStack(spacing: self.theme.metrics.spacing.md) {
                     Button("Cancel", action: self.onCancel)
-                        .meetingGlassAction()
+                        .fluidAction()
                         .keyboardShortcut(.cancelAction)
                         .disabled(self.isSaving)
                     Spacer()
                     Button(self.isSaving ? "Saving…" : "Save changes") { Task { await self.save() } }
-                        .meetingGlassAction(prominent: true)
+                        .fluidAction(.primary)
                         .keyboardShortcut(.defaultAction)
                         .disabled(self.isSaving)
                 }
             }
             .padding(self.theme.metrics.spacing.lg)
         }
-        .frame(minWidth: 480, idealWidth: 560, maxWidth: 560)
-        .frame(minHeight: 420, idealHeight: 560)
-        .background(self.theme.palette.windowBackground)
+        .frame(width: 560)
+        .frame(minHeight: 0, idealHeight: 560, maxHeight: .infinity)
         .alert(
             "Merge speakers?",
             isPresented: Binding(
@@ -167,25 +186,51 @@ struct MeetingAssignSpeakersSheet: View {
         HStack(alignment: .top, spacing: self.theme.metrics.spacing.md) {
             VStack(alignment: .leading, spacing: self.theme.metrics.spacing.xs) {
                 Text("Edit speakers")
-                    .font(self.theme.typography.title)
+                    .fluidText(.detailTitle)
                 Text("Rename voices or merge duplicate speakers. Changes apply when you save.")
-                    .font(self.theme.typography.bodySmall)
-                    .foregroundStyle(self.theme.palette.secondaryText)
+                    .fluidText(.body)
+                    .foregroundStyle(self.theme.look.secondaryText)
             }
             Spacer()
-            Button("Close", systemImage: "xmark") { self.onCancel() }
-                .labelStyle(.iconOnly)
-                .meetingGlassAction(circular: true)
+            FluidCloseButton { self.onCancel() }
                 .disabled(self.isSaving)
-                .accessibilityLabel("Close")
         }
         .padding(.horizontal, self.theme.metrics.spacing.xl)
         .padding(.vertical, self.theme.metrics.spacing.lg)
     }
 
     @ViewBuilder
+    private func calendarContext(for speaker: MeetingSessionSpeaker) -> some View {
+        if MeetingCalendarSpeakerNamer.isCalendarNamed(speaker) {
+            Text("Name from calendar invite")
+                .font(self.theme.typography.caption)
+                .foregroundStyle(self.theme.palette.secondaryText)
+        }
+    }
+
+    @ViewBuilder
+    private func inviteeMenu(for speaker: MeetingSessionSpeaker) -> some View {
+        if let session = self.session, self.edits.merges[speaker.id] == nil {
+            let invitees = MeetingCalendarSpeakerNamer.suggestions(for: speaker, in: session, draftNames: self.edits.names)
+            if !invitees.isEmpty {
+                Menu("Invitees") {
+                    ForEach(invitees) { attendee in
+                        Button(attendee.isCurrentUser ? "\(attendee.displayName) (you)" : attendee.displayName) {
+                            self.edits.names[speaker.id] = attendee.displayName
+                        }
+                    }
+                }
+                .fluidAction()
+                .fixedSize()
+                .disabled(self.isSaving)
+                .accessibilityLabel("Choose a name for \(speaker.displayName) from the invite")
+            }
+        }
+    }
+
+    @ViewBuilder
     private func row(for speaker: MeetingSessionSpeaker) -> some View {
-        let tint = speaker.isLocalUser ? self.accentColor : (self.tints[speaker.id] ?? self.theme.palette.tertiaryText)
+        let tint = speaker.isLocalUser ? self.accentColor : (self.tints[speaker.id] ?? self.theme.look.tertiaryText)
         let targets = self.mergeTargets(for: speaker)
         VStack(alignment: .leading, spacing: self.theme.metrics.spacing.sm) {
             HStack(spacing: self.theme.metrics.spacing.sm) {
@@ -193,49 +238,61 @@ struct MeetingAssignSpeakersSheet: View {
                     .fill(tint)
                     .frame(width: 10, height: 10)
                 Text(speaker.displayName)
-                    .font(self.theme.typography.captionSmall)
+                    .fluidText(.label)
                     .tracking(1.1)
                     .textCase(.uppercase)
-                    .foregroundStyle(self.theme.palette.secondaryText)
+                    .foregroundStyle(self.theme.look.secondaryText)
             }
 
             let quotes = self.quotesBySpeaker[speaker.id] ?? []
             if quotes.isEmpty {
                 Text("No transcript sample")
-                    .font(self.theme.typography.bodySmall)
-                    .foregroundStyle(self.theme.palette.tertiaryText)
+                    .fluidText(.body)
+                    .foregroundStyle(self.theme.look.tertiaryText)
                     .padding(.leading, self.theme.metrics.spacing.md)
                     .overlay(alignment: .leading) {
                         Rectangle().fill(tint.opacity(0.35)).frame(width: 2)
                     }
             } else {
                 VStack(alignment: .leading, spacing: self.theme.metrics.spacing.xs) {
-                    ForEach(Array(quotes.enumerated()), id: \.offset) { _, quote in
-                        Text(quote)
-                            .font(self.theme.typography.bodySmall)
-                            .foregroundStyle(self.theme.palette.secondaryText)
-                            .padding(.leading, self.theme.metrics.spacing.md)
-                            .overlay(alignment: .leading) {
-                                Rectangle().fill(tint.opacity(0.35)).frame(width: 2)
+                    ForEach(quotes, id: \.self) { quote in
+                        HStack(alignment: .firstTextBaseline, spacing: self.theme.metrics.spacing.sm) {
+                            Text(quote.text)
+                                .fluidText(.body)
+                                .foregroundStyle(self.theme.look.secondaryText)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            if let audioPlayback = self.audioPlayback {
+                                MeetingQuotePlayButton(
+                                    playback: audioPlayback.player,
+                                    progress: audioPlayback.player.progress,
+                                    sessionID: audioPlayback.sessionID,
+                                    segmentID: quote.segmentID,
+                                    speakerName: self.speakerName(speaker.id)
+                                )
+                                .disabled(self.isSaving)
                             }
+                        }
+                        .padding(.leading, self.theme.metrics.spacing.md)
+                        .overlay(alignment: .leading) {
+                            Rectangle().fill(tint.opacity(0.35)).frame(width: 2)
+                        }
                     }
                 }
             }
 
             HStack(spacing: self.theme.metrics.spacing.md) {
-                TextField(
+                FluidTextField(
                     speaker.displayName,
                     text: Binding(
                         get: { self.edits.names[speaker.id] ?? speaker.displayName },
                         set: { self.edits.names[speaker.id] = $0 }
-                    ),
-                    prompt: Text(speaker.displayName)
+                    )
                 )
-                .textFieldStyle(.roundedBorder)
-                .controlSize(.large)
                 .accessibilityLabel("Name for \(speaker.displayName)")
                 .focused(self.$focusedField, equals: speaker.id)
                 .disabled(self.isSaving || self.edits.merges[speaker.id] != nil)
+
+                self.inviteeMenu(for: speaker)
 
                 if self.edits.merges[speaker.id] == nil, !speaker.isLocalUser, !targets.isEmpty {
                     Menu("Merge…") {
@@ -245,29 +302,33 @@ struct MeetingAssignSpeakersSheet: View {
                             }
                         }
                     }
-                    .meetingGlassAction()
+                    .fluidAction()
                     .fixedSize()
                     .disabled(self.isSaving)
                     .accessibilityLabel("Merge \(self.speakerName(speaker.id)) with another speaker")
                 }
             }
 
+            self.calendarContext(for: speaker)
+
             if let target = self.edits.merges[speaker.id] {
                 HStack(spacing: self.theme.metrics.spacing.md) {
                     Text("Will merge into \(self.speakerName(target))")
-                        .font(self.theme.typography.caption)
-                        .foregroundStyle(self.theme.palette.secondaryText)
+                        .fluidText(.label)
+                        .foregroundStyle(self.theme.look.secondaryText)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 0)
                     Button("Cancel merge") { self.edits.setMerge(source: speaker.id, into: nil) }
-                        .meetingGlassAction()
+                        .fluidAction()
                         .disabled(self.isSaving)
                 }
             } else if speaker.isLocalUser || targets.isEmpty {
-                Text(speaker.isLocalUser ? "Your microphone voice is kept separate" :
-                    (speaker.trackKind == .microphone ? "No other microphone speakers" : "No other meeting-audio speakers"))
-                    .font(self.theme.typography.caption)
-                    .foregroundStyle(self.theme.palette.tertiaryText)
+                Text(
+                    speaker.isLocalUser ? "Your microphone voice is kept separate" :
+                        (speaker.trackKind == .microphone ? "No other microphone speakers" : "No other meeting-audio speakers")
+                )
+                .fluidText(.label)
+                .foregroundStyle(self.theme.look.tertiaryText)
             }
         }
     }
@@ -304,6 +365,59 @@ struct MeetingAssignSpeakersSheet: View {
         } else {
             // No separate "dismiss" callback: onCancel is just "close the sheet" either way.
             self.onCancel()
+        }
+    }
+}
+
+/// Plays the whole source paragraph of a quote; shares the transcript's single player.
+private struct MeetingQuotePlayButton: View {
+    @ObservedObject var playback: MeetingSegmentPlayback
+    /// The player keeps the segment active after it ends; only progress says it stopped sounding.
+    @ObservedObject var progress: MeetingPlaybackProgress
+    let sessionID: MeetingSessionID
+    let segmentID: MeetingTranscriptSegmentID
+    let speakerName: String
+
+    private var isSounding: Bool {
+        self.playback.activeSegmentID == self.segmentID && (self.playback.isLoading || self.progress.isPlaying)
+    }
+
+    var body: some View {
+        Button {
+            if self.isSounding {
+                self.playback.stop()
+            } else {
+                // For a finished sample this replays it from the start.
+                self.playback.toggle(sessionID: self.sessionID, segmentID: self.segmentID)
+            }
+        } label: {
+            Group {
+                if self.isSounding, self.playback.isLoading {
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Image(systemName: self.isSounding ? "stop.fill" : "play.fill")
+                }
+            }
+            .frame(width: 16, height: 16)
+        }
+        .fluidAction(size: .icon)
+        .help(self.isSounding ? "Stop" : "Play this sample")
+        .accessibilityLabel(self.isSounding ? "Stop sample from \(self.speakerName)" : "Play sample from \(self.speakerName)")
+    }
+}
+
+/// The transcript behind the sheet shows playback errors too, but the sheet covers it.
+private struct MeetingSamplePlaybackError: View {
+    @Environment(\.theme) private var theme
+    @ObservedObject var playback: MeetingSegmentPlayback
+
+    var body: some View {
+        if let errorMessage = self.playback.errorMessage {
+            FluidHairline()
+            FluidWarningLabel(errorMessage)
+                .padding(.horizontal, self.theme.metrics.spacing.xl)
+                .padding(.vertical, self.theme.metrics.spacing.sm)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 }

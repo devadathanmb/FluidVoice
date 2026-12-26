@@ -78,21 +78,15 @@ struct SearchableProviderPicker: View {
             .searchablePickerControlChrome(width: self.controlWidth, height: self.controlHeight)
         }
         .buttonStyle(.plain)
-        .popover(isPresented: self.$isShowingPopover, arrowEdge: .bottom) {
+        .fluidPopover(isPresented: self.$isShowingPopover, arrowEdge: .bottom) {
             VStack(spacing: 0) {
-                // Search field
-                HStack {
-                    Image(systemName: "magnifyingglass")
-                        .foregroundStyle(.secondary)
-                    TextField("Search providers...", text: self.$searchText)
-                        .textFieldStyle(.plain)
-                }
-                .searchablePickerSearchFieldChrome()
+                FluidSearchField(text: self.$searchText, placeholder: "Search providers")
+                    .padding(self.theme.metrics.spacing.sm)
 
-                Divider()
+                FluidHairline()
 
                 // Provider list
-                ScrollView {
+                FluidScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
                         // Built-in section
                         let builtIns = self.filteredProviders.filter { $0.isBuiltIn }
@@ -114,7 +108,7 @@ struct SearchableProviderPicker: View {
                         let saved = self.filteredProviders.filter { !$0.isBuiltIn }
                         if !saved.isEmpty {
                             if !builtIns.isEmpty {
-                                Divider()
+                                FluidHairline()
                                     .padding(.vertical, 4)
                             }
 
@@ -157,15 +151,14 @@ struct SearchableProviderPicker: View {
                 Spacer()
                 if provider.id == self.selectedProviderID {
                     Image(systemName: "checkmark")
-                        .foregroundStyle(self.theme.palette.accent)
+                        .foregroundStyle(self.theme.look.text)
                 }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .searchablePickerSelectedRowBackground(isSelected: provider.id == self.selectedProviderID)
+        .fluidSelectableRow(isSelected: provider.id == self.selectedProviderID)
     }
 }
 

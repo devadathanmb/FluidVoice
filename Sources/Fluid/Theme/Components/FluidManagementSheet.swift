@@ -1,62 +1,52 @@
 import SwiftUI
 
-/// Shared presentation only: callers retain dismissal guards and all settings ownership.
+/// The inside of a settings pop-up: title, Done and a scrolling page. Callers keep the dismissal
+/// guards and own the settings.
 struct FluidManagementSheet<Content: View>: View {
     @Environment(\.theme) private var theme
     let title: String
-    let subtitle: String
-    let symbol: String
     var dismissDisabled = false
-    var height: CGFloat = 650
     let close: () -> Void
     @ViewBuilder let content: () -> Content
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 16) {
-                Image(systemName: self.symbol)
-                    .font(.fluidSystem(size: 24, weight: .medium))
-                    .foregroundStyle(FluidBrandColors.blue)
-                    .frame(width: 52, height: 52)
-                    .background(FluidBrandColors.blue.opacity(0.10), in: RoundedRectangle(cornerRadius: 16))
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(self.title).font(self.theme.typography.title)
-                    Text(self.subtitle).font(self.theme.typography.body).foregroundStyle(self.theme.palette.secondaryText)
-                }
+            HStack {
+                Text(self.title).fluidText(.detailTitle)
+                    .foregroundStyle(self.theme.look.text)
+                    .accessibilityAddTraits(.isHeader)
                 Spacer()
                 Button("Done", action: self.close)
-                    .fluidGlassAction()
+                    .fluidAction()
                     .keyboardShortcut(.cancelAction)
                     .disabled(self.dismissDisabled)
             }
             .padding(28)
-            Divider()
-            ScrollView {
+            FluidHairline()
+            FluidScrollView {
                 VStack(alignment: .leading, spacing: 20, content: self.content)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(28)
             }
         }
-        .frame(width: 720, height: self.height)
-        .background(self.theme.palette.windowBackground)
-        .tint(FluidBrandColors.blue)
-        .appTheme(self.theme)
+        .tint(self.theme.look.text)
     }
 }
 
-/// Opaque content surfaces keep form text legible; glass is reserved for actions.
+/// A titled card of free-form rows, drawn like `FluidSettingsGroup` so the two sit side by side.
 struct FluidManagementGroup<Content: View>: View {
     @Environment(\.theme) private var theme
     let title: String
     @ViewBuilder let content: () -> Content
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(self.title).font(self.theme.typography.bodyStrong).foregroundStyle(self.theme.palette.secondaryText)
+        let shape = RoundedRectangle(cornerRadius: FluidSettingsLayout.cornerRadius, style: .continuous)
+        VStack(alignment: .leading, spacing: 0) {
+            FluidGroupHeader(title: self.title)
             VStack(alignment: .leading, spacing: 16, content: self.content)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(20)
-                .background(self.theme.palette.cardBackground, in: RoundedRectangle(cornerRadius: 16))
+                .padding(FluidSettingsLayout.rowInset)
+                .fluidLit(self.theme.look.card, in: shape)
         }
     }
 }

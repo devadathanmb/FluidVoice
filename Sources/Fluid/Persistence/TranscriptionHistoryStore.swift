@@ -9,7 +9,7 @@ import AppKit
 import Combine
 import Foundation
 
-nonisolated struct AudioBudgetMeasurementGate: Equatable, Sendable {
+nonisolated struct AudioBudgetMeasurementGate: Equatable {
     let revision: UInt64
     let budgetBytes: Int64
 
@@ -20,7 +20,7 @@ nonisolated struct AudioBudgetMeasurementGate: Equatable, Sendable {
 
 // MARK: - Transcription History Entry Model
 
-struct TranscriptionHistoryEntry: Codable, Identifiable, Equatable, Sendable {
+struct TranscriptionHistoryEntry: Codable, Identifiable, Equatable {
     let id: UUID
     let timestamp: Date
     let rawText: String
@@ -228,14 +228,12 @@ struct TranscriptionHistoryEntry: Codable, Identifiable, Equatable, Sendable {
         )
     }
 
-    /// A restore can hand an existing id different text, and the search index only
-    /// replaces a row whose revision rose. Bumping past the restored revision, the
-    /// indexed one and the wall clock keeps that true whichever backup the text came
-    /// from, including one written before this field existed.
     mutating func markRestored(over indexed: UInt64?, at date: Date = Date()) {
-        let now = UInt64(max(1, date.timeIntervalSince1970 * 1000))
-        let base = max(now, self.searchRevision ?? 1, indexed ?? 1)
-        self.searchRevision = base == .max ? .max : base + 1
+        self.searchRevision = HistorySearchRevision.afterRestore(
+            restored: self.searchRevision,
+            indexed: indexed,
+            at: date
+        )
     }
 }
 
@@ -253,7 +251,7 @@ final class TranscriptionHistoryStore: ObservableObject {
 
     private let writer: TranscriptionHistoryWriter
     private var loadTask: Task<Void, Never>?
-    @Published private var hasLoaded = false
+    @Published private(set) var hasLoaded = false
     private var pendingUpserts: [UUID: TranscriptionHistoryEntry] = [:]
     private var pendingDeletes: Set<UUID> = []
     private var pendingReplacement = false
@@ -294,20 +292,41 @@ final class TranscriptionHistoryStore: ObservableObject {
     @Published private(set) var audioPruningDeferred = false
     private(set) var audioSaveGeneration: UInt64 = 0
     private var calendarObservers: [NSObjectProtocol] = []
+    struct AudioStorage {
+        let deleteAudio: @Sendable (String) -> Int64
+        let audioUsageBytes: @Sendable () -> Int64
+        let deleteUnreferencedAudioFiles: @Sendable (Set<String>) -> (fileCount: Int, byteCount: Int64)
+
+        static let live = Self(
+            deleteAudio: { DictationAudioHistoryStore.shared.deleteAudio(fileName: $0) },
+            audioUsageBytes: { DictationAudioHistoryStore.shared.audioUsageBytes() },
+            deleteUnreferencedAudioFiles: { DictationAudioHistoryStore.shared.deleteUnreferencedAudioFiles(referencedFileNames: $0) }
+        )
+    }
+
     private let summaryNow: () -> Date
     private let summaryCalendar: () -> Calendar
     private let deleteAllAudioFiles: () -> Void
+    private let audioStorage: AudioStorage
+    private let audioBudgetBytes: () -> Int64
+    private let weekendsDontBreakStreak: () -> Bool
 
     init(
         writer: TranscriptionHistoryWriter = TranscriptionHistoryWriter(),
         summaryNow: @escaping () -> Date = Date.init,
         summaryCalendar: @escaping () -> Calendar = { Calendar.current },
-        deleteAllAudioFiles: @escaping () -> Void = { DictationAudioHistoryStore.shared.deleteAllAudioFiles() }
+        deleteAllAudioFiles: @escaping () -> Void = { DictationAudioHistoryStore.shared.deleteAllAudioFiles() },
+        audioStorage: AudioStorage = .live,
+        audioBudgetBytes: @escaping () -> Int64 = { SettingsStore.shared.audioHistoryBudgetBytes },
+        weekendsDontBreakStreak: @escaping () -> Bool = { SettingsStore.shared.weekendsDontBreakStreak }
     ) {
         self.writer = writer
         self.summaryNow = summaryNow
         self.summaryCalendar = summaryCalendar
         self.deleteAllAudioFiles = deleteAllAudioFiles
+        self.audioStorage = audioStorage
+        self.audioBudgetBytes = audioBudgetBytes
+        self.weekendsDontBreakStreak = weekendsDontBreakStreak
         self.observeSummaryCalendarChanges()
         self.loadEntries()
     }
@@ -389,7 +408,7 @@ final class TranscriptionHistoryStore: ObservableObject {
     func deleteEntry(id: UUID) {
         self.invalidateAutomaticAudioBudgetMeasurement()
         if let audio = self.entries.first(where: { $0.id == id })?.audio {
-            DictationAudioHistoryStore.shared.deleteAudio(fileName: audio.fileName)
+            _ = self.audioStorage.deleteAudio(audio.fileName)
         }
         let previousCount = self.entries.count
         self.entries.removeAll { $0.id == id }
@@ -410,7 +429,7 @@ final class TranscriptionHistoryStore: ObservableObject {
         self.invalidateAutomaticAudioBudgetMeasurement()
         for entry in self.entries where ids.contains(entry.id) {
             if let audio = entry.audio {
-                DictationAudioHistoryStore.shared.deleteAudio(fileName: audio.fileName)
+                _ = self.audioStorage.deleteAudio(audio.fileName)
             }
         }
         let previousCount = self.entries.count
@@ -461,7 +480,12 @@ final class TranscriptionHistoryStore: ObservableObject {
 
     /// Get entries filtered by date range
     func entriesInRange(from startDate: Date, to endDate: Date) -> [TranscriptionHistoryEntry] {
-        self.entries.filter { $0.timestamp >= startDate && $0.timestamp <= endDate }
+        let start = startDate.timeIntervalSinceReferenceDate
+        let end = endDate.timeIntervalSinceReferenceDate
+        return self.entries.filter {
+            let timestamp = $0.timestamp.timeIntervalSinceReferenceDate
+            return timestamp >= start && timestamp <= end
+        }
     }
 
     /// Get total character count across all entries
@@ -500,11 +524,11 @@ final class TranscriptionHistoryStore: ObservableObject {
         expectedSaveGeneration: UInt64? = nil
     ) {
         if let expectedSaveGeneration, expectedSaveGeneration != self.audioSaveGeneration {
-            DictationAudioHistoryStore.shared.deleteAudio(fileName: audio.fileName)
+            _ = self.audioStorage.deleteAudio(audio.fileName)
             return
         }
         guard let index = self.entries.firstIndex(where: { $0.id == entryID }) else {
-            DictationAudioHistoryStore.shared.deleteAudio(fileName: audio.fileName)
+            _ = self.audioStorage.deleteAudio(audio.fileName)
             return
         }
         self.entries[index] = self.entries[index].replacingAudio(audio)
@@ -565,7 +589,7 @@ final class TranscriptionHistoryStore: ObservableObject {
 
         var updatedEntries = self.entries
         let referencedFileNames = savedFileNames.union(updatedEntries.compactMap { $0.audio?.fileName })
-        let orphanedAudio = DictationAudioHistoryStore.shared.deleteUnreferencedAudioFiles(referencedFileNames: referencedFileNames)
+        let orphanedAudio = self.audioStorage.deleteUnreferencedAudioFiles(referencedFileNames)
         if orphanedAudio.fileCount > 0 {
             currentBytes = max(0, currentBytes - orphanedAudio.byteCount)
             DebugLogger.shared.info("Pruned orphaned dictation audio (\(orphanedAudio.fileCount) files)", source: "TranscriptionHistoryStore")
@@ -576,7 +600,7 @@ final class TranscriptionHistoryStore: ObservableObject {
         var changed: [TranscriptionHistoryEntry] = []
         for index in updatedEntries.indices.reversed() {
             guard let audio = updatedEntries[index].audio else { continue }
-            let removedBytes = DictationAudioHistoryStore.shared.deleteAudio(fileName: audio.fileName)
+            let removedBytes = self.audioStorage.deleteAudio(audio.fileName)
             currentBytes = max(0, currentBytes - removedBytes)
             updatedEntries[index] = updatedEntries[index].replacingAudio(nil)
             changed.append(updatedEntries[index])
@@ -621,10 +645,11 @@ final class TranscriptionHistoryStore: ObservableObject {
         while true {
             let gate = AudioBudgetMeasurementGate(
                 revision: self.audioBudgetRevision,
-                budgetBytes: SettingsStore.shared.audioHistoryBudgetBytes
+                budgetBytes: self.audioBudgetBytes()
             )
+            let audioStorage = self.audioStorage
             let currentBytes = await Task.detached(priority: .utility) {
-                DictationAudioHistoryStore.shared.audioUsageBytes()
+                audioStorage.audioUsageBytes()
             }.value
             // Check legacy history before reading: an import that finishes during the read could
             // otherwise retire its key after a snapshot that lacks the imported rows.
@@ -640,7 +665,7 @@ final class TranscriptionHistoryStore: ObservableObject {
             let legacyPending = await self.writer.pendingLegacyHistory()
             guard gate.accepts(
                 currentRevision: self.audioBudgetRevision,
-                currentBudgetBytes: SettingsStore.shared.audioHistoryBudgetBytes
+                currentBudgetBytes: self.audioBudgetBytes()
             ) else {
                 continue
             }
@@ -805,8 +830,12 @@ final class TranscriptionHistoryStore: ObservableObject {
 
     private nonisolated static func calculateTodaySummary(entries: [TranscriptionHistoryEntry], day: DateInterval?) -> TodaySummary {
         guard let day else { return TodaySummary(words: 0, transcriptions: 0) }
+        // Early macOS 27.2 betas lack Foundation's Date >= / <= symbols.
+        let start = day.start.timeIntervalSinceReferenceDate
+        let end = day.end.timeIntervalSinceReferenceDate
         let totals = entries.reduce(into: (words: 0, transcriptions: 0)) { result, entry in
-            guard entry.timestamp >= day.start, entry.timestamp < day.end else { return }
+            let timestamp = entry.timestamp.timeIntervalSinceReferenceDate
+            guard timestamp >= start, timestamp < end else { return }
             result.words += Self.countWords(in: entry.processedText)
             result.transcriptions += 1
         }
@@ -817,7 +846,7 @@ final class TranscriptionHistoryStore: ObservableObject {
 // MARK: - Stats Computation Extension
 
 extension TranscriptionHistoryStore {
-    nonisolated struct TodaySummary: Equatable, Sendable {
+    nonisolated struct TodaySummary: Equatable {
         let words: Int
         let transcriptions: Int
 
@@ -953,7 +982,7 @@ extension TranscriptionHistoryStore {
     /// Current streak (consecutive days including today or yesterday)
     var currentStreak: Int {
         let calendar = Calendar.current
-        let skipWeekends = SettingsStore.shared.weekendsDontBreakStreak
+        let skipWeekends = self.weekendsDontBreakStreak()
 
         // Filter out weekend days if setting is enabled (so weekend usage doesn't interfere)
         let days: [Date]
@@ -1040,7 +1069,7 @@ extension TranscriptionHistoryStore {
     /// Best streak ever achieved
     var bestStreak: Int {
         let calendar = Calendar.current
-        let skipWeekends = SettingsStore.shared.weekendsDontBreakStreak
+        let skipWeekends = self.weekendsDontBreakStreak()
 
         // Filter out weekend days if setting is enabled (so weekend usage doesn't interfere)
         let days: [Date]

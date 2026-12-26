@@ -6,22 +6,36 @@ struct MeetingRecordingCanvas: View {
     let trackHealth: [MeetingAudioTrackKind: MeetingTrackHealth]
     let liveTranscript: MeetingLiveTranscriptSnapshot
     let isStopping: Bool
+    var isPaused = false
+    let notes: MeetingNotesModel
     let onStop: () -> Void
     var onRename: ((String) -> Void)? = nil
+    var calendarChoices: [MeetingCalendarEvent] = []
+    var onChooseCalendarEvent: (MeetingCalendarEvent) -> Void = { _ in }
+    var onDeclineCalendarEvent: () -> Void = {}
     var errorMessage: String? = nil
+    /// The meeting last left on the Notes tab, so the next canvas for it can open on Notes too.
+    var notesTabSessionID: Binding<MeetingSessionID?> = .constant(nil)
 
     @Environment(\.theme) private var theme
+    @State private var liveSection: MeetingDocumentSection = .captions
+
+    private var status: (title: String, symbol: String, spoken: String) {
+        if self.isStopping { return ("Saving recording", "stop.circle.fill", "Meeting recording is stopping") }
+        if self.isPaused { return ("Paused", "pause.circle.fill", "Meeting recording paused") }
+        return ("Recording", "record.circle.fill", "Meeting recording in progress")
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: self.theme.metrics.spacing.xl) {
             TimelineView(.periodic(from: .now, by: 1)) { context in
                 HStack(spacing: self.theme.metrics.spacing.md) {
                     Label(
-                        self.isStopping ? "Saving recording" : "Recording",
-                        systemImage: self.isStopping ? "stop.circle.fill" : "record.circle.fill"
+                        self.status.title,
+                        systemImage: self.status.symbol
                     )
                     .font(self.theme.typography.captionStrong)
-                    .foregroundStyle(self.isStopping ? self.theme.palette.warning : Color(nsColor: .systemRed))
+                    .foregroundStyle(self.isStopping || self.isPaused ? self.theme.look.text : self.theme.look.destructive)
                     Spacer(minLength: 0)
                     Text(Self.durationText(context.date.timeIntervalSince(self.session.startedAt)))
                         .font(self.theme.typography.codeCaption)
@@ -29,16 +43,16 @@ struct MeetingRecordingCanvas: View {
                 }
                 .accessibilityElement(children: .combine)
                 .accessibilityLabel(
-                    "\(self.isStopping ? "Meeting recording is stopping" : "Meeting recording in progress"), " +
+                    "\(self.status.spoken), " +
                         "\(Self.durationText(context.date.timeIntervalSince(self.session.startedAt))) elapsed"
                 )
             }
 
             VStack(alignment: .leading, spacing: self.theme.metrics.spacing.sm) {
-                MeetingDocumentTitle(title: self.session.title)
+                MeetingDocumentTitle(title: self.session.displayTitle)
                     .lineLimit(2)
                     .editableTitle(
-                        self.session.title,
+                        self.session.displayTitle,
                         id: String(describing: self.session.id),
                         enabled: !self.isStopping && self.onRename != nil,
                         editorFont: .system(.largeTitle, design: .serif).weight(.medium),
@@ -52,13 +66,21 @@ struct MeetingRecordingCanvas: View {
                     .foregroundStyle(self.theme.palette.secondaryText)
                     .lineLimit(1)
                     .help(self.sourceSummary)
+                if let event = self.session.calendarLink?.event {
+                    MeetingInviteeLine(event: event)
+                }
+                if !self.isStopping {
+                    MeetingCalendarChip(
+                        link: self.session.calendarLink,
+                        choices: self.calendarChoices,
+                        onChoose: self.onChooseCalendarEvent,
+                        onDecline: self.onDeclineCalendarEvent
+                    )
+                }
             }
 
             if let errorMessage, !errorMessage.isEmpty {
-                Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
-                    .font(self.theme.typography.bodySmall)
-                    .foregroundStyle(self.theme.palette.warning)
-                    .fixedSize(horizontal: false, vertical: true)
+                FluidWarningLabel(errorMessage)
                     .accessibilityIdentifier("meeting-recording-action-error")
             }
 
@@ -67,7 +89,7 @@ struct MeetingRecordingCanvas: View {
                     HStack(spacing: self.theme.metrics.spacing.xl) { self.sourceHealth }
                     VStack(alignment: .leading, spacing: self.theme.metrics.spacing.sm) { self.sourceHealth }
                 }
-                Divider()
+                FluidHairline()
             }
 
             if let warning = self.session.microphoneEchoWarning {
@@ -77,9 +99,20 @@ struct MeetingRecordingCanvas: View {
                     isSubtle: true
                 )
             }
-            MeetingLiveTranscriptCard(snapshot: self.liveTranscript)
+            VStack(alignment: .leading, spacing: self.theme.metrics.spacing.lg) {
+                MeetingDocumentTabs(selection: self.$liveSection, sections: [.captions, .notes])
+                if self.liveSection == .notes {
+                    MeetingNotesPane(notes: self.notes, minHeight: 72, fillsHeight: true)
+                        .accessibilityIdentifier("meeting-recording-notes")
+                } else {
+                    MeetingLiveTranscriptCard(snapshot: self.liveTranscript)
+                }
+            }
+            // Only this area gives up height in short windows, so the header and Stop stay on screen.
+            .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
+            .clipped()
 
-            Divider()
+            FluidHairline()
             FluidGlassControlGroup {
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: self.theme.metrics.spacing.lg) {
@@ -97,15 +130,23 @@ struct MeetingRecordingCanvas: View {
                 }
             }
         }
+        .onAppear {
+            if self.notesTabSessionID.wrappedValue == self.session.id { self.liveSection = .notes }
+        }
+        .onChange(of: self.liveSection) { _, section in
+            self.notesTabSessionID.wrappedValue = section == .notes ? self.session.id : nil
+        }
     }
 
     private var recordingFooter: some View {
-        Text(self.isStopping
-            ? "Saving your recording before transcription begins."
-            : "Speaker labels are added after recording.")
-            .font(self.theme.typography.caption)
-            .foregroundStyle(self.theme.palette.secondaryText)
-            .fixedSize(horizontal: false, vertical: true)
+        Text(
+            self.isStopping
+                ? "Saving your recording before transcription begins."
+                : "Speaker labels are added after recording."
+        )
+        .font(self.theme.typography.caption)
+        .foregroundStyle(self.theme.palette.secondaryText)
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     private var stopButton: some View {
@@ -119,7 +160,7 @@ struct MeetingRecordingCanvas: View {
                 Label("Stop & Transcribe", systemImage: "stop.fill")
             }
         }
-        .meetingGlassAction(prominent: true, tone: Color(nsColor: .systemRed))
+        .fluidAction(.destructive)
         .disabled(self.isStopping)
     }
 
@@ -138,7 +179,7 @@ struct MeetingRecordingCanvas: View {
         return "\(applicationName) · \(microphoneName)"
     }
 
-    private static func durationText(_ duration: TimeInterval) -> String {
+    static func durationText(_ duration: TimeInterval) -> String {
         let total = max(0, Int(duration.rounded(.down)))
         let hours = total / 3600
         let minutes = (total % 3600) / 60
@@ -170,17 +211,14 @@ private struct MeetingLiveTranscriptCard: View {
                     } label: {
                         Image(systemName: "captions.bubble")
                     }
-                    .meetingGlassAction(circular: true)
+                    .fluidAction(size: .icon)
                     .help("Show the live captions overlay")
                     .accessibilityLabel("Show live captions overlay")
                 }
             }
 
             if let indicator = self.availabilityIndicator {
-                Label(indicator, systemImage: "exclamationmark.circle")
-                    .font(self.theme.typography.caption)
-                    .foregroundStyle(self.theme.palette.warning)
-                    .fixedSize(horizontal: false, vertical: true)
+                FluidWarningLabel(indicator)
             }
             if self.rows.isEmpty {
                 VStack(alignment: .leading, spacing: self.theme.metrics.spacing.sm) {
@@ -215,13 +253,14 @@ private struct MeetingLiveTranscriptCard: View {
 
     private var scrollingBubbleList: some View {
         MeetingLiveBubbleScrollList(rows: self.rows, documentStyle: true)
-            .frame(minHeight: 120, maxHeight: .infinity)
+            .frame(minHeight: 0, maxHeight: .infinity)
     }
 }
 
 struct MeetingProcessingCanvas: View {
     let session: MeetingSession
     let stage: MeetingProcessingStage
+    let notes: MeetingNotesModel
 
     @Environment(\.theme) private var theme
 
@@ -244,13 +283,13 @@ struct MeetingProcessingCanvas: View {
             }
 
             VStack(alignment: .leading, spacing: self.theme.metrics.spacing.sm) {
-                MeetingDocumentTitle(title: self.session.title)
+                MeetingDocumentTitle(title: self.session.displayTitle)
                 Text("You can close this window. Processing continues on this Mac.")
                     .font(self.theme.typography.bodySmall)
                     .foregroundStyle(self.theme.palette.secondaryText)
             }
 
-            Divider()
+            FluidHairline()
             VStack(alignment: .leading, spacing: self.theme.metrics.spacing.xxl) {
                 ForEach(Array(self.stages.enumerated()), id: \.element) { index, stage in
                     HStack(spacing: self.theme.metrics.spacing.md) {
@@ -261,8 +300,10 @@ struct MeetingProcessingCanvas: View {
                         VStack(alignment: .leading, spacing: self.theme.metrics.spacing.xs) {
                             Text(Self.title(for: stage))
                                 .font(self.theme.typography.bodyStrong)
-                                .foregroundStyle(self.stage != .completed && index > self.activeIndex
-                                    ? self.theme.palette.secondaryText : self.theme.palette.primaryText)
+                                .foregroundStyle(
+                                    self.stage != .completed && index > self.activeIndex
+                                        ? self.theme.palette.secondaryText : self.theme.palette.primaryText
+                                )
                             if stage == self.stage {
                                 Text(Self.detail(for: stage))
                                     .font(self.theme.typography.caption)
@@ -277,6 +318,9 @@ struct MeetingProcessingCanvas: View {
                 }
             }
             .padding(.vertical, self.theme.metrics.spacing.sm)
+
+            MeetingNotesSection(notes: self.notes)
+                .accessibilityIdentifier("meeting-processing-notes")
         }
     }
 
@@ -325,6 +369,53 @@ struct MeetingProcessingCanvas: View {
     }
 }
 
+/// The notes editor and its save error. Without `fillsHeight` it has a fixed height, so inside a
+/// ScrollView it scrolls internally instead of growing the page.
+private struct MeetingNotesPane: View {
+    @ObservedObject var notes: MeetingNotesModel
+    let minHeight: CGFloat
+    var fillsHeight = false
+
+    @Environment(\.theme) private var theme
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: self.theme.metrics.spacing.sm) {
+            MeetingMarkdownEditor(text: self.$notes.text, documentID: self.notes.sessionID)
+                .frame(minHeight: self.minHeight, idealHeight: self.minHeight, maxHeight: self.fillsHeight ? .infinity : self.minHeight)
+            if let saveError = self.notes.saveError {
+                FluidWarningLabel(saveError)
+            }
+        }
+    }
+}
+
+/// A labelled, fixed-height notes editor for canvases that scroll.
+private struct MeetingNotesSection: View {
+    let notes: MeetingNotesModel
+
+    @Environment(\.theme) private var theme
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: self.theme.metrics.spacing.sm) {
+            Text("Notes")
+                .font(self.theme.typography.captionStrong)
+                .foregroundStyle(self.theme.palette.secondaryText)
+                .accessibilityAddTraits(.isHeader)
+            MeetingNotesPane(notes: self.notes, minHeight: 200)
+        }
+    }
+}
+
+/// Observes the notes so typing re-renders only this button, not the whole result canvas.
+private struct MeetingNotesCopyButton: View {
+    @ObservedObject var notes: MeetingNotesModel
+
+    var body: some View {
+        FluidCopyButton(help: "Copy notes", title: "Copy") { ClipboardService.copyToClipboard(self.notes.text) }
+            .disabled(MeetingSession.normalizedNotes(self.notes.text) == nil)
+    }
+}
+
 /// Escape also dismisses: viewing a past meeting is a detail view, not a mode.
 private struct MeetingCloseTranscriptButton: View {
     let action: () -> Void
@@ -333,7 +424,7 @@ private struct MeetingCloseTranscriptButton: View {
         Button(action: self.action) {
             MeetingDocumentActionLabel(title: "Close", symbol: "xmark")
         }
-        .meetingGlassAction()
+        .fluidAction()
         .keyboardShortcut(.cancelAction)
         .help("Close this transcript")
         .accessibilityLabel("Close transcript")
@@ -369,21 +460,27 @@ struct MeetingResultCanvas: View {
     let session: MeetingSession
     let isQuiescent: Bool
     let canUndo: Bool
+    let notes: MeetingNotesModel
     @State private var showsProbableEchoes = false
     @StateObject private var playback = MeetingSegmentPlayback()
-    let onCopyTranscript: (MeetingSession, Bool) -> Void
+    let onCopyTranscript: (MeetingSession, Bool) -> Bool
     let onExportTranscript: (MeetingSession, MeetingTranscriptExportFormat, Bool) -> Void
     let onReassignSegment: (MeetingTranscriptSegmentID, SessionSpeakerID) -> Void
     var onEditTranscriptSegment: (MeetingTranscriptSegmentID, String, Int) async -> String? = { _, _, _ in "Transcript editing is unavailable." }
     let onNameUnknownSegment: (MeetingTranscriptSegmentID, String) -> Void
     let onUndo: () async -> Bool
     let onRenameSession: (String) -> Void
+    /// Nil where this macOS has no on-device model.
+    var onAutoGenerateTitle: (() -> Void)? = nil
+    var isGeneratingTitle = false
     let onRetranscribe: (String) -> Void
     let onAssignSpeakers: (MeetingSpeakerEdits) async -> String?
     let onClose: (() -> Void)?
     var isRetranscribing = false
     /// Opens FluidMeet settings on Integrations, so adding an agent is one step from any meeting.
     var onOpenIntegrations: (() -> Void)? = nil
+    var resumesSummary = false
+    var resumesNotes = false
 
     @Environment(\.theme) private var theme
     @Environment(\.undoManager) private var undoManager
@@ -397,10 +494,9 @@ struct MeetingResultCanvas: View {
     @State private var retranscriptionLanguageCode = "en"
     @State private var isShowingAssignSpeakers = false
     @State private var assignSpeakersFocus: SessionSpeakerID?
-    @State private var copied = false
-    @State private var copyRevision = 0
     @State private var documentSection: MeetingDocumentSection = .transcript
-    @ObservedObject private var summaryActivity = MeetingSummaryActivityCoordinator.shared
+    @State private var isTitleScrolledOff = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// Naming is reached by clicking a speaker's name, so the sheet opens on the one clicked.
     private func presentAssignSpeakers(focusing speakerID: SessionSpeakerID?) {
@@ -419,6 +515,10 @@ struct MeetingResultCanvas: View {
 
     private var speakerTints: [SessionSpeakerID: Color] {
         MeetingSpeakerPalette.tints(for: self.session.activeSpeakers)
+    }
+
+    private var canPlayAudio: Bool {
+        self.session.retention.audioDeletedAt == nil && self.session.hasFinalizedAudio && self.isQuiescent
     }
 
     private var hasEchoSegments: Bool {
@@ -458,17 +558,26 @@ struct MeetingResultCanvas: View {
         let activeSpeakers = self.session.activeSpeakers.filter { visibleSpeakerIDs.contains($0.id) }
         let rows = self.rows(for: visibleSegments)
         // One scroller preserves a readable document at short window heights.
-        ScrollView {
+        FluidScrollView {
             VStack(alignment: .leading, spacing: self.theme.metrics.spacing.xxl) {
                 VStack(alignment: .leading, spacing: self.theme.metrics.spacing.xl) {
                     self.documentHeader(hasText: !visibleSegments.isEmpty)
-                    MeetingDocumentTabs(selection: self.$documentSection, isEnabled: self.summaryActivity.selectionLock == nil)
+                        .onGeometryChange(for: Bool.self) { $0.frame(in: .scrollView).maxY < 0 } action: { self.isTitleScrolledOff = $0 }
+                    MeetingDocumentTabs(selection: self.$documentSection)
                 }
 
-                if self.documentSection == .summary {
+                switch self.documentSection {
+                case .summary:
                     MeetingSummaryView(session: self.session, isQuiescent: self.isQuiescent)
                         .id(self.session.id)
-                } else {
+                case .notes:
+                    VStack(alignment: .trailing, spacing: self.theme.metrics.spacing.md) {
+                        MeetingNotesCopyButton(notes: self.notes)
+                        MeetingNotesPane(notes: self.notes, minHeight: 320)
+                            .accessibilityIdentifier("meeting-result-notes")
+                    }
+                    .padding(.top, self.theme.metrics.spacing.sm)
+                case .transcript, .captions:
                     if let warning = self.session.microphoneEchoWarning {
                         MeetingAudioTranscriptNotice(
                             text: "Some audio may have an echo.",
@@ -479,82 +588,99 @@ struct MeetingResultCanvas: View {
                     if self.session.hasIncompleteTranscriptCoverage {
                         MeetingAudioTranscriptNotice(text: "Transcription may be incomplete.")
                     }
-                    if !activeSpeakers.isEmpty {
-                        VStack(alignment: .leading, spacing: self.theme.metrics.spacing.sm) {
-                            self.speakerStrip(activeSpeakers)
-                            if self.session.state == .completed,
+                    LazyVStack(alignment: .leading, spacing: self.theme.metrics.spacing.xxl, pinnedViews: [.sectionHeaders]) {
+                        Section {
+                            if !activeSpeakers.isEmpty, self.session.state == .completed,
                                let note = Self.speakerAccuracyNote(speakerCount: self.session.activeSpeakers.count)
                             {
                                 self.speakerAccuracyNoteView(note, speakerCount: self.session.activeSpeakers.count)
+                                    // Cancels the stack spacing so the note stays attached to the strip, as before pinning.
+                                    .padding(.top, -self.theme.metrics.spacing.xxl)
                             }
-                        }
-                    }
-
-                    if let errorMessage = self.playback.errorMessage {
-                        Label(errorMessage, systemImage: "exclamationmark.triangle")
-                            .font(self.theme.typography.caption)
-                            .foregroundStyle(self.theme.palette.warning)
-                    }
-                    if visibleSegments.isEmpty {
-                        VStack(alignment: .leading, spacing: self.theme.metrics.spacing.sm) {
-                            Text("No transcript text")
-                                .font(self.theme.typography.bodyStrong)
-                                .foregroundStyle(self.theme.palette.primaryText)
-                            Text(self.emptyTranscriptDescription)
-                                .font(self.theme.typography.body)
-                                .foregroundStyle(self.theme.palette.secondaryText)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        .padding(.vertical, self.theme.metrics.spacing.sm)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    } else {
-                        LazyVStack(alignment: .leading, spacing: self.theme.metrics.spacing.xxl) {
-                            ForEach(rows, id: \.segment.id) { row in
-                                MeetingTranscriptSegmentRow(
-                                    segment: row.segment,
-                                    speakerName: MeetingTranscriptExporter.speakerLabel(
-                                        for: row.segment,
-                                        in: self.session,
-                                        speakerNames: speakerNames
-                                    ),
-                                    speakerTint: row.segment.speakerID.flatMap { self.speakerTints[$0] },
-                                    onNameUnknown: {
-                                        self.pendingNameUnknownSegmentID = row.segment.id
-                                        self.pendingUnknownSpeakerName = ""
-                                    },
-                                    isLocalUser: row.isLocal,
-                                    reassignTargets: activeSpeakers.filter { $0.id != row.segment.speakerID },
-                                    isQuiescent: self.isQuiescent,
-                                    onReassign: { speakerID in self.onReassignSegment(row.segment.id, speakerID) },
-                                    canPlayAudio: self.session.retention.audioDeletedAt == nil && self.session.hasFinalizedAudio && self.isQuiescent,
-                                    isAudioExpanded: self.playback.activeSegmentID == row.segment.id,
-                                    playback: self.playback,
-                                    isLoadingAudio: self.playback.activeSegmentID == row.segment.id && self.playback.isLoading,
-                                    onPlayAudio: { self.playback.toggle(sessionID: self.session.id, segmentID: row.segment.id) },
-                                    isEditingText: self.pendingEditedSegment?.id == row.segment.id,
-                                    onEditText: { if self.isQuiescent { self.pendingEditedSegment = row.segment } },
-                                    onSaveText: { text in
-                                        guard let editing = self.pendingEditedSegment, editing.id == row.segment.id else {
-                                            return "This paragraph is no longer being edited."
+                            if let errorMessage = self.playback.errorMessage {
+                                FluidWarningLabel(errorMessage)
+                            }
+                            if visibleSegments.isEmpty {
+                                VStack(alignment: .leading, spacing: self.theme.metrics.spacing.sm) {
+                                    Text("No transcript text")
+                                        .font(self.theme.typography.bodyStrong)
+                                        .foregroundStyle(self.theme.palette.primaryText)
+                                    Text(self.emptyTranscriptDescription)
+                                        .font(self.theme.typography.body)
+                                        .foregroundStyle(self.theme.palette.secondaryText)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                .padding(.vertical, self.theme.metrics.spacing.sm)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            } else {
+                                ForEach(rows, id: \.segment.id) { row in
+                                    MeetingTranscriptSegmentRow(
+                                        segment: row.segment,
+                                        speakerName: MeetingTranscriptExporter.speakerLabel(
+                                            for: row.segment,
+                                            in: self.session,
+                                            speakerNames: speakerNames
+                                        ),
+                                        speakerTint: row.segment.speakerID.flatMap { self.speakerTints[$0] },
+                                        onNameUnknown: {
+                                            self.pendingNameUnknownSegmentID = row.segment.id
+                                            self.pendingUnknownSpeakerName = ""
+                                        },
+                                        onRenameSpeaker: { self.presentAssignSpeakers(focusing: row.segment.speakerID) },
+                                        isLocalUser: row.isLocal,
+                                        reassignTargets: activeSpeakers.filter { $0.id != row.segment.speakerID },
+                                        isQuiescent: self.isQuiescent,
+                                        onReassign: { speakerID in self.onReassignSegment(row.segment.id, speakerID) },
+                                        canPlayAudio: self.canPlayAudio,
+                                        isAudioExpanded: self.playback.activeSegmentID == row.segment.id,
+                                        playback: self.playback,
+                                        isLoadingAudio: self.playback.activeSegmentID == row.segment.id && self.playback.isLoading,
+                                        onPlayAudio: { self.playback.toggle(sessionID: self.session.id, segmentID: row.segment.id) },
+                                        isEditingText: self.isQuiescent && self.pendingEditedSegment?.id == row.segment.id,
+                                        onEditText: { if self.isQuiescent { self.pendingEditedSegment = row.segment } },
+                                        onSaveText: { text in
+                                            guard let editing = self.pendingEditedSegment, editing.id == row.segment.id else {
+                                                return "This paragraph is no longer being edited."
+                                            }
+                                            let error = await self.onEditTranscriptSegment(editing.id, text, editing.revision)
+                                            if error == nil, self.pendingEditedSegment?.id == editing.id {
+                                                self.pendingEditedSegment = nil
+                                            }
+                                            return error
+                                        },
+                                        onCancelEditText: {
+                                            if self.pendingEditedSegment?.id == row.segment.id { self.pendingEditedSegment = nil }
                                         }
-                                        let error = await self.onEditTranscriptSegment(editing.id, text, editing.revision)
-                                        if error == nil, self.pendingEditedSegment?.id == editing.id {
-                                            self.pendingEditedSegment = nil
-                                        }
-                                        return error
-                                    },
-                                    onCancelEditText: {
-                                        if self.pendingEditedSegment?.id == row.segment.id { self.pendingEditedSegment = nil }
+                                    )
+                                }
+                            }
+                        } header: {
+                            if !visibleSegments.isEmpty {
+                                Group {
+                                    if activeSpeakers.isEmpty {
+                                        self.copyTranscriptButton
+                                            .frame(maxWidth: .infinity, alignment: .trailing)
+                                    } else {
+                                        self.speakerStrip(activeSpeakers, showsCompactTitle: self.isTitleScrolledOff)
                                     }
-                                )
+                                }
+                                .padding(.vertical, self.theme.metrics.spacing.sm)
+                                .background(self.theme.palette.windowBackground)
+                                .overlay(alignment: .bottom) {
+                                    Rectangle()
+                                        .fill(self.theme.palette.separator)
+                                        .frame(height: 1)
+                                        .opacity(self.isTitleScrolledOff ? 1 : 0)
+                                        .accessibilityHidden(true)
+                                }
+                                .animation(self.reduceMotion ? nil : .easeOut(duration: 0.15), value: self.isTitleScrolledOff)
                             }
                         }
-                        .padding(.bottom, self.theme.metrics.spacing.xxl)
                     }
+                    .padding(.bottom, self.theme.metrics.spacing.xxl)
                 }
             }
-            .frame(maxWidth: 760, alignment: .leading)
-            .frame(maxWidth: .infinity, alignment: .center)
+            .fluidPageContent()
         }
         .id(self.session.id)
         .onAppear { self.refreshUndoRegistration() }
@@ -571,18 +697,15 @@ struct MeetingResultCanvas: View {
             self.refreshUndoRegistration()
         }
         .onChange(of: self.session.retention.audioDeletedAt) { _, _ in self.playback.stop() }
-        .onChange(of: self.isQuiescent) { _, value in
-            if !value {
-                self.playback.stop()
-            }
+        .onChange(of: self.isQuiescent) { _, value in if !value { self.playback.stop() } }
+        .onChange(of: self.documentSection) { _, _ in
+            self.playback.stop()
+            // A summary generated right after typing must see the last keystrokes.
+            self.notes.flush()
         }
-        .onChange(of: self.documentSection) { _, _ in self.playback.stop() }
+        // The sheet plays samples through the same player; never leave a row player open behind or after it.
+        .onChange(of: self.isShowingAssignSpeakers) { _, _ in self.playback.stop() }
         .onChange(of: self.showsProbableEchoes) { _, _ in self.playback.stop() }
-        .task(id: self.copyRevision) {
-            guard self.copied else { return }
-            do { try await Task.sleep(for: .seconds(2)) } catch { return }
-            self.copied = false
-        }
         .alert(
             "Name Unknown Speaker",
             isPresented: Binding(
@@ -608,7 +731,7 @@ struct MeetingResultCanvas: View {
         } message: {
             Text("Enter a new title for this meeting.")
         }
-        .sheet(isPresented: self.$isChoosingRetranscriptionLanguage) {
+        .fluidPopup(isPresented: self.$isChoosingRetranscriptionLanguage, size: .fitted) {
             MeetingRetranscriptionLanguageSheet(
                 languages: MeetingRetranscriptionLanguage.choices,
                 currentLanguageCode: self.session.languageCode,
@@ -623,22 +746,24 @@ struct MeetingResultCanvas: View {
             )
         }
         // Prevents an echo toggle left on for one meeting from leaking into the next.
-        .onChange(of: self.session.id) { _, _ in
-            self.documentSection = .transcript
-            self.copied = false
+        .onChange(of: self.session.id, initial: true) { _, _ in
+            self.documentSection = self.resumesSummary ? .summary : self.resumesNotes ? .notes : .transcript
             self.showsProbableEchoes = false
             self.isShowingAssignSpeakers = false
             self.pendingNameUnknownSegmentID = nil
+            self.isTitleScrolledOff = false
         }
-        .sheet(isPresented: self.$isShowingAssignSpeakers) {
+        .fluidPopup(isPresented: self.$isShowingAssignSpeakers, size: .fitted, dismissesOnOutsideClick: false) {
             MeetingAssignSpeakersSheet(
                 speakers: self.session.activeSpeakers,
                 quotesBySpeaker: Dictionary(uniqueKeysWithValues: self.session.activeSpeakers.map {
                     ($0.id, MeetingAssignSpeakersQuoteSource.sampleQuotes(for: $0.id, in: self.session.transcriptSegments))
                 }),
+                audioPlayback: self.canPlayAudio ? (self.playback, self.session.id) : nil,
                 tints: self.speakerTints,
                 accentColor: self.theme.palette.accent,
                 focusedSpeakerID: self.assignSpeakersFocus,
+                session: self.session,
                 onSave: self.onAssignSpeakers,
                 onCancel: { self.isShowingAssignSpeakers = false }
             )
@@ -647,26 +772,30 @@ struct MeetingResultCanvas: View {
 
     /// Actions sit beside the title so the header has no empty corner above the tabs.
     private func documentHeader(hasText: Bool) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: self.theme.metrics.spacing.lg) {
-            VStack(alignment: .leading, spacing: self.theme.metrics.spacing.md) {
-                MeetingDocumentTitle(title: self.session.title)
+        VStack(alignment: .leading, spacing: self.theme.metrics.spacing.md) {
+            HStack(alignment: .firstTextBaseline, spacing: self.theme.metrics.spacing.lg) {
+                MeetingDocumentTitle(title: self.session.displayTitle)
                     .editableTitle(
-                        self.session.title,
+                        self.session.displayTitle,
                         id: String(describing: self.session.id),
                         enabled: self.isQuiescent,
                         editorFont: .system(.largeTitle, design: .serif).weight(.medium),
+                        menuAction: self.autoGenerateTitleAction,
                         onRename: self.onRenameSession
                     )
-                self.meetingMetadata
-                if self.session.state != .completed { self.documentStatus }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                FluidGlassControlGroup {
+                    self.moreMenu(hasText: hasText)
+                }
+                .fixedSize()
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            FluidGlassControlGroup {
-                HStack(spacing: self.theme.metrics.spacing.sm) {
-                    self.transcriptActions(hasText: hasText)
+            VStack(alignment: .leading, spacing: self.theme.metrics.spacing.sm) {
+                self.meetingMetadata
+                if let event = self.session.calendarLink?.event {
+                    MeetingInviteeLine(event: event)
                 }
             }
-            .fixedSize()
+            if self.session.state != .completed { self.documentStatus }
         }
     }
 
@@ -684,7 +813,7 @@ struct MeetingResultCanvas: View {
     static func speakerAccuracyNote(speakerCount: Int) -> String? {
         guard speakerCount > 0 else { return nil }
         guard speakerCount > self.reliableSpeakerLimit else {
-            return "Speaker labels are automatic. Name speakers above; double-click a paragraph to edit its text."
+            return "Speaker labels are automatic. Name speakers above; use Edit on a paragraph to fix its text."
         }
         return "\(speakerCount) speakers found. Above \(self.reliableSpeakerLimit), labels are less reliable: one person may show up twice, or two people as one."
     }
@@ -700,20 +829,40 @@ struct MeetingResultCanvas: View {
         .accessibilityElement(children: .combine)
     }
 
-    private func speakerStrip(_ speakers: [MeetingSessionSpeaker]) -> some View {
+    private func speakerStrip(_ speakers: [MeetingSessionSpeaker], showsCompactTitle: Bool) -> some View {
         VStack(alignment: .leading, spacing: self.theme.metrics.spacing.sm) {
             HStack(spacing: self.theme.metrics.spacing.sm) {
-                Text("Speakers")
-                    .font(self.theme.typography.caption)
-                    .foregroundStyle(self.theme.palette.tertiaryText)
-                Spacer(minLength: 0)
+                HStack(alignment: .firstTextBaseline, spacing: 0) {
+                    // Collapses to zero width while hidden, so "Speakers" keeps its place; the row's height never changes.
+                    HStack(alignment: .firstTextBaseline, spacing: self.theme.metrics.spacing.sm) {
+                        Text(self.session.title)
+                            .font(.system(.headline, design: .serif))
+                            .foregroundStyle(self.theme.palette.primaryText)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Text("·")
+                            .font(self.theme.typography.caption)
+                            .foregroundStyle(self.theme.palette.tertiaryText)
+                            .accessibilityHidden(true)
+                    }
+                    .padding(.trailing, self.theme.metrics.spacing.sm)
+                    .frame(maxWidth: showsCompactTitle ? nil : 0, alignment: .leading)
+                    .clipped()
+                    .opacity(showsCompactTitle ? 1 : 0)
+                    .accessibilityHidden(!showsCompactTitle)
+                    Text("Speakers")
+                        .font(self.theme.typography.caption)
+                        .foregroundStyle(self.theme.palette.tertiaryText)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
                 Button("Edit speakers", systemImage: "pencil") {
                     self.presentAssignSpeakers(focusing: nil)
                 }
-                .fluidGlassAction()
+                .fluidAction()
                 .disabled(!self.isQuiescent)
+                self.copyTranscriptButton
             }
-            ScrollView(.horizontal, showsIndicators: false) {
+            FluidScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: self.theme.metrics.spacing.lg) {
                     ForEach(speakers) { speaker in
                         MeetingSpeakerChip(
@@ -731,18 +880,13 @@ struct MeetingResultCanvas: View {
         }
     }
 
-    @ViewBuilder private func transcriptActions(hasText: Bool) -> some View {
-        Button {
+    private var copyTranscriptButton: some View {
+        FluidCopyButton(help: "Copy transcript", title: "Copy") {
             self.onCopyTranscript(self.session, self.showsProbableEchoes)
-            self.copied = true
-            self.copyRevision += 1
-        } label: {
-            MeetingDocumentActionLabel(title: self.copied ? "Copied" : "Copy", symbol: self.copied ? "checkmark" : "doc.on.doc")
         }
-        .meetingGlassAction()
-        .disabled(!hasText || self.documentSection != .transcript)
-        .help("Copy transcript")
-        .accessibilityLabel(self.copied ? "Transcript copied" : "Copy transcript")
+    }
+
+    private func moreMenu(hasText: Bool) -> some View {
         Menu {
             Menu("Export", systemImage: "square.and.arrow.up") {
                 Button("Text…") { self.onExportTranscript(self.session, .text, self.showsProbableEchoes) }
@@ -752,6 +896,9 @@ struct MeetingResultCanvas: View {
             .disabled(!hasText || self.documentSection != .transcript)
             Divider()
             self.renameMeetingAction
+            if let autoGenerateTitle = self.autoGenerateTitleAction {
+                autoGenerateTitle.button
+            }
             Button("Redo transcript…", systemImage: "arrow.clockwise") {
                 self.retranscriptionLanguageCode = self.session.languageCode
                 self.isChoosingRetranscriptionLanguage = true
@@ -773,10 +920,16 @@ struct MeetingResultCanvas: View {
         } label: {
             MeetingDocumentActionLabel(title: "More", disclosure: true)
         }
-        .fluidGlassMenuAction()
+        .fluidActionMenu()
         .meetingHoverFeedback()
         .help("More transcript actions")
         .accessibilityLabel("More transcript actions")
+    }
+
+    private var autoGenerateTitleAction: EditableTitleMenuAction? {
+        self.onAutoGenerateTitle.map {
+            .autoGenerateTitle(isGenerating: self.isGeneratingTitle, isEnabled: self.isQuiescent, action: $0)
+        }
     }
 
     private var renameMeetingAction: some View {
@@ -812,7 +965,7 @@ struct MeetingResultCanvas: View {
         return "\(speaker.displayName) (You)"
     }
 
-    // Only explicitly persisted legacy ownership metadata receives the local-user treatment.
+    /// Only explicitly persisted legacy ownership metadata receives the local-user treatment.
     private func isLocalSegment(_ segment: MeetingTranscriptSegment) -> Bool {
         guard let speakerID = segment.speakerID,
               let speaker = self.session.speakers.first(where: { $0.id == speakerID })
@@ -826,7 +979,7 @@ struct MeetingResultCanvas: View {
                 .fixedSize()
                 .help(self.session.startedAt.formatted(date: .complete, time: .shortened))
             Text("·").accessibilityHidden(true)
-            Label(Self.durationText(self.session.duration), systemImage: "clock")
+            Label(MeetingRecordingCanvas.durationText(self.session.duration), systemImage: "clock")
                 .fixedSize()
             Text("·").accessibilityHidden(true)
             Label(self.sourceName, systemImage: self.session.mode.capturesComputerAudio ? "macwindow" : "person.2")
@@ -842,7 +995,7 @@ struct MeetingResultCanvas: View {
         .accessibilityElement(children: .combine)
         .accessibilityLabel(
             "\(self.session.startedAt.formatted(date: .abbreviated, time: .shortened)), " +
-                "\(Self.durationText(self.session.duration)), \(self.sourceName), " +
+                "\(MeetingRecordingCanvas.durationText(self.session.duration)), \(self.sourceName), " +
                 "microphone: \(self.session.selectedMicrophone.displayName), " +
                 "language: \(self.transcriptLanguageName)"
         )
@@ -853,7 +1006,7 @@ struct MeetingResultCanvas: View {
     }
 
     private var sourceName: String {
-        self.session.capturedApplication?.displayName ?? "In-room meeting"
+        self.session.captureSourceName
     }
 
     private var emptyTranscriptDescription: String {
@@ -886,7 +1039,7 @@ struct MeetingResultCanvas: View {
         switch self.session.state {
         case .completed: "checkmark.circle.fill"
         case .failed: "xmark.circle.fill"
-        case .interrupted: "exclamationmark.circle.fill"
+        case .interrupted: "exclamationmark.triangle"
         case .processing: "ellipsis.circle.fill"
         case .recording, .recordingDegraded, .preparing, .stopping: "record.circle.fill"
         }
@@ -895,22 +1048,11 @@ struct MeetingResultCanvas: View {
     private var statusColor: Color {
         switch self.session.state {
         case .completed: self.theme.palette.success
-        case .failed: Color(nsColor: .systemRed)
-        case .interrupted: self.theme.palette.warning
+        case .failed: self.theme.look.destructive
+        case .interrupted: self.theme.look.text
         case .processing: self.theme.palette.accent
-        case .recording, .recordingDegraded, .preparing, .stopping: self.theme.palette.warning
+        case .recording, .recordingDegraded, .preparing, .stopping: self.theme.look.destructive
         }
-    }
-
-    private static func durationText(_ duration: TimeInterval) -> String {
-        let total = max(0, Int(duration.rounded(.down)))
-        let hours = total / 3600
-        let minutes = (total % 3600) / 60
-        let seconds = total % 60
-        if hours > 0 {
-            return String(format: "%d:%02d:%02d", hours, minutes, seconds)
-        }
-        return String(format: "%d:%02d", minutes, seconds)
     }
 }
 
@@ -922,6 +1064,7 @@ struct MeetingFailureCanvas: View {
     let onRevealAudio: (MeetingSession) -> Void
     let onRecordAgain: (MeetingSession) -> Void
     let onClose: (() -> Void)?
+    let notes: MeetingNotesModel
 
     @Environment(\.theme) private var theme
 
@@ -950,10 +1093,7 @@ struct MeetingFailureCanvas: View {
     var body: some View {
         VStack(alignment: .leading, spacing: self.theme.metrics.spacing.xl) {
             HStack(spacing: self.theme.metrics.spacing.lg) {
-                Label(self.title, systemImage: "exclamationmark.circle")
-                    .font(self.theme.typography.captionStrong)
-                    .foregroundStyle(self.theme.palette.warning)
-                    .fixedSize(horizontal: false, vertical: true)
+                FluidWarningLabel(self.title)
                 Spacer(minLength: 0)
                 if let onClose {
                     FluidGlassControlGroup {
@@ -962,7 +1102,7 @@ struct MeetingFailureCanvas: View {
                 }
             }
             MeetingDocumentTitle(title: self.session?.title ?? "Recording setup")
-            Divider()
+            FluidHairline()
             VStack(alignment: .leading, spacing: self.theme.metrics.spacing.xl) {
                 Text(self.message)
                     .font(self.theme.typography.body)
@@ -991,6 +1131,10 @@ struct MeetingFailureCanvas: View {
                     VStack(alignment: .leading, spacing: self.theme.metrics.spacing.sm) { self.recoveryActions }
                 }
             }
+            if self.session != nil {
+                MeetingNotesSection(notes: self.notes)
+                    .accessibilityIdentifier("meeting-failure-notes")
+            }
         }
     }
 
@@ -1007,16 +1151,16 @@ struct MeetingFailureCanvas: View {
                     Label("Retry transcription", systemImage: "arrow.clockwise")
                 }
             }
-            .meetingGlassAction(prominent: true)
+            .fluidAction(.primary)
             .disabled(self.isRetrying)
             Button("Show audio", systemImage: "folder", action: { self.onRevealAudio(session) })
-                .meetingGlassAction()
+                .fluidAction()
         }
         if let session {
             Button("Record again", systemImage: "arrow.counterclockwise.circle") {
                 self.onRecordAgain(session)
             }
-            .meetingGlassAction(prominent: !self.hasRecoverableAudio)
+            .fluidAction(!self.hasRecoverableAudio ? .primary : .secondary)
             .disabled(self.isRetrying)
         }
     }
@@ -1031,7 +1175,7 @@ private struct MeetingAudioTranscriptNotice: View {
     var body: some View {
         Label(self.text, systemImage: self.isSubtle ? "info.circle" : "exclamationmark.triangle")
             .font(self.theme.typography.caption)
-            .foregroundStyle(self.isSubtle ? self.theme.palette.secondaryText : self.theme.palette.warning)
+            .foregroundStyle(self.isSubtle ? self.theme.look.secondaryText : self.theme.look.text)
             .fixedSize(horizontal: false, vertical: true)
             .help(self.detail ?? self.text)
     }
@@ -1057,7 +1201,7 @@ private struct MeetingTrackHealthRow: View {
     private var statusColor: Color {
         switch self.health.status {
         case .healthy: self.theme.palette.success
-        case .degraded, .unavailable: self.theme.palette.warning
+        case .degraded, .unavailable: self.theme.look.text
         case .waiting, .stopped: self.theme.palette.secondaryText
         }
     }
@@ -1065,7 +1209,7 @@ private struct MeetingTrackHealthRow: View {
     private var statusIcon: String {
         switch self.health.status {
         case .healthy: "checkmark.circle.fill"
-        case .degraded, .unavailable: "exclamationmark.circle.fill"
+        case .degraded, .unavailable: "exclamationmark.triangle"
         case .waiting: "ellipsis.circle"
         case .stopped: "stop.circle"
         }
@@ -1078,8 +1222,7 @@ private struct MeetingTrackHealthRow: View {
                     .font(self.theme.typography.captionStrong)
                     .foregroundStyle(self.theme.palette.secondaryText)
                     .fixedSize()
-                ProgressView(value: min(max(Double(self.health.level), 0), 1))
-                    .progressViewStyle(.linear)
+                FluidProgressBar(fraction: Double(self.health.level), height: 4)
                     .frame(width: 44)
                     .accessibilityLabel("\(self.title) level")
                 Image(systemName: self.statusIcon)
@@ -1090,7 +1233,7 @@ private struct MeetingTrackHealthRow: View {
             if self.health.status == .degraded || self.health.status == .unavailable {
                 Text(self.statusText)
                     .font(self.theme.typography.caption)
-                    .foregroundStyle(self.theme.palette.warning)
+                    .foregroundStyle(self.theme.look.text)
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -1129,6 +1272,7 @@ private struct MeetingTranscriptSegmentRow: View {
     let speakerName: String
     let speakerTint: Color?
     let onNameUnknown: () -> Void
+    let onRenameSpeaker: () -> Void
     let isLocalUser: Bool
     let reassignTargets: [MeetingSessionSpeaker]
     let isQuiescent: Bool
@@ -1169,18 +1313,23 @@ private struct MeetingTranscriptSegmentRow: View {
                         } label: {
                             Label("Assign speaker", systemImage: "tag")
                         }
-                        .fluidGlassAction()
+                        .fluidAction()
                         .disabled(!self.isQuiescent || self.isEditingText)
                         .help("Tag this unknown paragraph with a speaker")
                         .accessibilityLabel("Assign speaker to unknown paragraph")
                     }
+                    Button("Edit", systemImage: "pencil", action: self.beginEditing)
+                        .fluidAction()
+                        .disabled(!self.isQuiescent || self.isEditingText)
+                        .help("Edit this paragraph's text")
+                        .accessibilityLabel("Edit text for \(self.speakerName)'s paragraph")
                     Button {
                         if self.isAudioExpanded { self.playback.stop() } else { self.onPlayAudio() }
                     } label: {
                         Label(self.isAudioExpanded ? "Close" : "Audio", systemImage: self.isAudioExpanded ? "xmark" : "play.fill")
                             .frame(minWidth: 54)
                     }
-                    .fluidGlassAction()
+                    .fluidAction()
                     .disabled(!self.canPlayAudio && !self.isAudioExpanded)
                     .help(self.isAudioExpanded ? "Close audio player" : (self.canPlayAudio ? "Play this speaker chunk" : "Audio unavailable"))
                     .accessibilityLabel(self.isAudioExpanded ? "Close audio player" : "Play audio chunk for \(self.speakerName)")
@@ -1226,6 +1375,10 @@ private struct MeetingTranscriptSegmentRow: View {
                     }
                     .disabled(!self.isQuiescent)
                 }
+            } else {
+                Divider()
+                Button("Rename \(self.speakerName)…", systemImage: "person.text.rectangle") { self.onRenameSpeaker() }
+                    .disabled(!self.isQuiescent)
             }
         }
         .accessibilityElement(children: .contain)
@@ -1278,13 +1431,8 @@ struct MeetingTranscriptTextEditor: View {
                 .foregroundStyle(self.theme.palette.primaryText)
                 .lineSpacing(5)
                 .lineLimit(1...20)
-                .padding(self.theme.metrics.spacing.sm)
-                .background(self.theme.palette.cardBackground, in: RoundedRectangle(cornerRadius: self.theme.metrics.corners.sm))
-                .overlay {
-                    RoundedRectangle(cornerRadius: self.theme.metrics.corners.sm)
-                        .strokeBorder(self.theme.palette.accent.opacity(0.45), lineWidth: 1)
-                }
                 .focused(self.$isFocused)
+                .fluidFieldChrome(isFocused: self.isFocused)
                 .disabled(self.isSaving)
                 .accessibilityLabel("Edit transcript paragraph")
                 .onSubmit { self.save() }
@@ -1299,9 +1447,7 @@ struct MeetingTranscriptTextEditor: View {
                     self.isFocused = true
                 }
             if let errorMessage {
-                Text(errorMessage)
-                    .font(self.theme.typography.caption)
-                    .foregroundStyle(self.theme.palette.warning)
+                FluidWarningLabel(errorMessage)
             }
             HStack(spacing: self.theme.metrics.spacing.sm) {
                 Text("Enter to save · Escape to cancel")
@@ -1311,10 +1457,10 @@ struct MeetingTranscriptTextEditor: View {
                 FluidGlassControlGroup {
                     HStack(spacing: self.theme.metrics.spacing.sm) {
                         Button("Cancel", action: self.onCancel)
-                            .fluidGlassAction()
+                            .fluidAction()
                             .disabled(self.isSaving)
                         Button(self.isSaving ? "Saving…" : "Save", action: self.save)
-                            .fluidGlassAction(prominent: true)
+                            .fluidAction(.primary)
                             .keyboardShortcut(.return, modifiers: .command)
                             .disabled(self.isSaving || self.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
@@ -1348,10 +1494,10 @@ private struct MeetingRetranscriptionLanguageSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: self.theme.metrics.spacing.lg) {
             Text("Redo transcript")
-                .font(self.theme.typography.title)
+                .fluidText(.detailTitle)
             Text("Transcribe saved audio again with your latest saved replacements. Keep the current language or choose another. This replaces the transcript.")
-                .font(self.theme.typography.body)
-                .foregroundStyle(self.theme.palette.secondaryText)
+                .fluidText(.body)
+                .foregroundStyle(self.theme.look.secondaryText)
                 .fixedSize(horizontal: false, vertical: true)
             Menu {
                 Picker("Language", selection: self.$selection) {
@@ -1368,12 +1514,12 @@ private struct MeetingRetranscriptionLanguageSheet: View {
             .disabled(self.isBusy || self.languages.isEmpty)
             HStack {
                 Button("Cancel", action: self.onCancel)
-                    .meetingGlassAction()
+                    .fluidAction()
                     .keyboardShortcut(.cancelAction)
                     .disabled(self.isBusy)
                 Spacer()
                 Button(self.isBusy ? "Transcribing…" : "Transcribe", action: self.onConfirm)
-                    .meetingGlassAction(prominent: true)
+                    .fluidAction(.primary)
                     .keyboardShortcut(.defaultAction)
                     .disabled(
                         self.isBusy || !MeetingRetranscriptionLanguage.canRetranscribe(
@@ -1386,7 +1532,6 @@ private struct MeetingRetranscriptionLanguageSheet: View {
         }
         .padding(self.theme.metrics.spacing.xl)
         .frame(width: 460)
-        .background(self.theme.palette.windowBackground)
-        .interactiveDismissDisabled(self.isBusy)
+        .fluidPopupDismissDisabled(self.isBusy)
     }
 }

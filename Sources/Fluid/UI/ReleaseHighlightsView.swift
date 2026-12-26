@@ -2,82 +2,97 @@ import SwiftUI
 
 struct ReleaseHighlightsView: View {
     let canExplore: Bool
+    let showsIllustrations: Bool
     let version: String
     let content: ReleaseHighlightsContent
     let onClose: (ReleaseHighlightsContent.Destination?) -> Void
     @Environment(\.theme) private var theme
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 28) {
+        VStack(alignment: .leading, spacing: self.theme.metrics.spacing.lg) {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("FLUIDVOICE \(self.version)")
                         .font(self.theme.typography.captionStrong)
                         .tracking(2)
-                        .foregroundStyle(self.theme.palette.secondaryText)
+                        .foregroundStyle(self.theme.look.secondaryText)
                     Text(self.content.title)
-                        .font(.system(size: 30, weight: .semibold))
-                        .foregroundStyle(self.theme.palette.primaryText)
+                        .font(.fluidSystem(size: 30, weight: .semibold))
+                        .foregroundStyle(self.theme.look.text)
                         .accessibilityAddTraits(.isHeader)
                     Text(self.content.subtitle)
                         .font(self.theme.typography.body)
-                        .foregroundStyle(self.theme.palette.secondaryText)
+                        .foregroundStyle(self.theme.look.secondaryText)
                 }
                 Spacer()
-                Button { self.onClose(nil) } label: {
-                    Image(systemName: "xmark")
-                }
-                .fluidGlassAction(circular: true, quiet: true)
-                .accessibilityLabel("Close what’s new")
-                .help("Close (Esc)")
+                FluidCloseButton(title: "Close what’s new") { self.onClose(nil) }
+                    .help("Close (Esc)")
             }
-            HStack(alignment: .top, spacing: 18) {
+            ViewThatFits(in: .vertical) {
+                self.details.fixedSize(horizontal: false, vertical: true)
+                ScrollView { self.details }
+            }
+        }
+        .padding(self.theme.metrics.spacing.xl)
+        .frame(idealWidth: AppTheme.Look.releaseHighlightsWidth, maxWidth: AppTheme.Look.releaseHighlightsWidth)
+    }
+
+    private var details: some View {
+        VStack(alignment: .leading, spacing: self.theme.metrics.spacing.lg) {
+            HStack(alignment: .top, spacing: self.theme.metrics.spacing.lg) {
                 ForEach(self.content.features) { feature in
                     self.feature(feature)
                 }
             }
-            Text(.init(self.content.officialSiteNotice))
-                .font(self.theme.typography.body)
-                .foregroundStyle(self.theme.palette.primaryText)
-                .fixedSize(horizontal: false, vertical: true)
-            Text("Always here in Help → What’s new.")
-                .font(self.theme.typography.caption)
-                .foregroundStyle(self.theme.palette.tertiaryText)
-                .frame(maxWidth: .infinity)
+            FluidHairline()
+            HStack(alignment: .firstTextBaseline, spacing: self.theme.metrics.spacing.lg) {
+                ForEach(self.content.notes) { note in
+                    VStack(alignment: .leading, spacing: self.theme.metrics.spacing.xs) {
+                        Text(note.title)
+                            .fluidText(.rowTitle)
+                            .foregroundStyle(self.theme.look.text)
+                        Text(note.detail)
+                            .font(self.theme.typography.bodySmall)
+                            .foregroundStyle(self.theme.look.secondaryText)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityElement(children: .combine)
+                }
+            }
         }
-        .padding(30)
-        .frame(width: 800)
-        .background(self.theme.palette.contentBackground)
-        .onExitCommand { self.onClose(nil) }
+        .frame(maxWidth: .infinity)
     }
 
     private func feature(_ feature: ReleaseHighlightsContent.Feature) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            ReleaseFeaturePreview(kind: feature.preview)
-                .frame(height: 156)
-                .clipped()
-                .clipShape(RoundedRectangle(cornerRadius: 12))
-                .accessibilityHidden(true)
-                .padding(.bottom, 20)
+            if self.showsIllustrations {
+                ReleaseFeaturePreview(kind: feature.preview)
+                    .frame(height: AppTheme.Look.releaseIllustrationHeight)
+                    .clipped()
+                    .clipShape(RoundedRectangle(cornerRadius: self.theme.metrics.corners.md))
+                    .accessibilityHidden(true)
+                    .padding(.bottom, self.theme.metrics.spacing.xl)
+            }
             Text(feature.eyebrow)
-                .font(.system(size: 9, weight: .semibold))
+                .font(.fluidSystem(size: 9, weight: .semibold))
                 .tracking(1)
-                .foregroundStyle(self.theme.palette.secondaryText)
+                .foregroundStyle(self.theme.look.secondaryText)
                 .padding(.bottom, 8)
             Text(feature.title)
-                .font(.system(size: 17, weight: .semibold))
-                .foregroundStyle(self.theme.palette.primaryText)
+                .font(.fluidSystem(size: 17, weight: .semibold))
+                .foregroundStyle(self.theme.look.text)
                 .accessibilityAddTraits(.isHeader)
                 .padding(.bottom, 10)
             Text(feature.detail)
                 .font(self.theme.typography.bodySmall)
-                .foregroundStyle(self.theme.palette.secondaryText)
+                .foregroundStyle(self.theme.look.secondaryText)
                 .lineSpacing(3)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(minHeight: 68, alignment: .topLeading)
             FluidGlassControlGroup {
                 Button(feature.action, systemImage: "arrow.up.right") { self.onClose(feature.destination) }
-                    .fluidGlassAction()
+                    .fluidAction()
                     .disabled(!self.canExplore)
             }
             .padding(.top, 18)

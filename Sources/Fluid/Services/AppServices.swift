@@ -26,6 +26,25 @@ final class AppServices: ObservableObject {
     /// Shared singleton instance
     static let shared = AppServices()
 
+    /// Every main window, including the menu bar's reopened window, uses this listener.
+    lazy var hotkeyManager: GlobalHotkeyManager = {
+        let settings = SettingsStore.shared
+        let manager = GlobalHotkeyManager(
+            asrService: self.asr,
+            primaryShortcuts: settings.primaryDictationShortcuts,
+            promptModeShortcut: settings.promptModeHotkeyShortcut,
+            commandModeShortcut: settings.commandModeHotkeyShortcut,
+            rewriteModeShortcut: settings.rewriteModeHotkeyShortcut,
+            promptShortcutAssignments: settings.dictationPromptShortcutAssignments(),
+            promptModeShortcutEnabled: settings.promptModeShortcutEnabled,
+            commandModeShortcutEnabled: settings.commandModeShortcutEnabled,
+            rewriteModeShortcutEnabled: settings.rewriteModeShortcutEnabled
+        )
+        manager.setHotkeyMode(settings.hotkeyMode)
+        manager.registerDebugToggleTriggerIfEnabled()
+        return manager
+    }()
+
     // MARK: - Startup Gate
 
     /// Flag indicating the UI has completed its initial render.
@@ -105,6 +124,11 @@ final class AppServices: ObservableObject {
         return arbiter
     }
 
+    private(set) lazy var meetingSummaryGeneration = MeetingSummaryGeneration()
+
+    /// Set by the open meeting view so quit can save notes typed in the last second.
+    weak var meetingNotes: MeetingNotesModel?
+
     private var _meetingSessionCoordinator: MeetingSessionCoordinator?
     var meetingSessionCoordinator: MeetingSessionCoordinator {
         if let existing = self._meetingSessionCoordinator {
@@ -127,6 +151,11 @@ final class AppServices: ObservableObject {
             validateRecordingModels: {
                 guard CPUArchitecture.isAppleSilicon else {
                     throw MeetingParakeetNemotronRuntimeError.unsupportedArchitecture
+                }
+            },
+            detectedCallApplication: { [weak self] in
+                self?.meetingAutomaticTarget.map {
+                    MeetingApplicationIdentity(bundleIdentifier: $0.bundleIdentifier, processID: $0.pid, displayName: $0.bundleIdentifier)
                 }
             }
         )
@@ -157,6 +186,7 @@ final class AppServices: ObservableObject {
             await coordinator.ensureRestored()
             guard SettingsStore.shared.fluidMeetEnabled else { return }
             await coordinator.sweepExpiredAudio()
+            coordinator.nameSavedMeetings()
         }
         return coordinator
     }
@@ -381,8 +411,13 @@ final class AppServices: ObservableObject {
     }
 
     /// Read-only checks for MeetingAutoDetector: never force either lazy service into existence.
-    var isMeetingSessionCoordinatorMaterialized: Bool { self._meetingSessionCoordinator != nil }
-    var activeExclusiveActivityIfASRMaterialized: ASRExclusiveActivity? { self._asr?.activeExclusiveActivity }
+    var isMeetingSessionCoordinatorMaterialized: Bool {
+        self._meetingSessionCoordinator != nil
+    }
+
+    var activeExclusiveActivityIfASRMaterialized: ASRExclusiveActivity? {
+        self._asr?.activeExclusiveActivity
+    }
 
     /// Legacy UI guard; ASRService is the atomic source of truth for acquisition.
     var hasActiveMeetingActivity: Bool {

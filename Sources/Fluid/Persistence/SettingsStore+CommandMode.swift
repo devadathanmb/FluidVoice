@@ -3,7 +3,9 @@ import CryptoKit
 import Foundation
 
 extension SettingsStore {
-    private var commandModeLinkedToGlobalKey: String { "CommandModeLinkedToGlobal" }
+    private var commandModeLinkedToGlobalKey: String {
+        "CommandModeLinkedToGlobal"
+    }
 
     var commandModeLinkedToGlobal: Bool {
         get {
@@ -73,9 +75,9 @@ extension SettingsStore {
 
         guard self.isCommandModeProviderVerified(providerID) else {
             if self.commandModeLinkedToGlobal {
-                return "Command Mode needs a verified chat provider. Choose a verified model, or verify a provider in AI Settings."
+                return "Command Mode needs a verified chat provider. Choose a verified model, or verify a provider in Speech & AI."
             }
-            return "Command Mode needs a verified chat provider. Verify this provider in AI Settings before using Command Mode."
+            return "Command Mode needs a verified chat provider. Verify this provider in Speech & AI before using Command Mode."
         }
 
         return nil
@@ -117,6 +119,7 @@ extension SettingsStore {
                   seenProviders.insert(key).inserted,
                   self.isCommandModeProviderVerified(providerID, apiKeys: apiKeys) else { continue }
             var seenModels = Set<String>()
+            let baseURL = self.commandModeProviderBaseURL(for: providerID)
             for rawModel in self.commandModeModels(for: providerID) {
                 let model = rawModel.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !model.isEmpty, !self.isUnsupportedCommandModeModel(model), seenModels.insert(model).inserted else { continue }
@@ -124,7 +127,8 @@ extension SettingsStore {
                     providerID: providerID,
                     providerName: provider.name,
                     modelID: model,
-                    displayName: ModelDisplayName.forID(model)
+                    displayName: ModelDisplayName.forID(model),
+                    doesAcceptImages: ModelImageSupport.shared.isSupported(model, baseURL: baseURL)
                 ))
             }
         }
@@ -133,7 +137,8 @@ extension SettingsStore {
                 providerID: AppleIntelligenceAvailability.providerID,
                 providerName: "Apple Intelligence",
                 modelID: AppleIntelligenceAvailability.modelID,
-                displayName: AppleIntelligenceAvailability.modelID
+                displayName: AppleIntelligenceAvailability.modelID,
+                doesAcceptImages: false
             ))
         }
         return options

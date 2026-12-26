@@ -13,10 +13,13 @@ import SwiftUI
 enum SettingsSearchTarget: Hashable {
     case general
     case fluidMeet
+    case meetingIntegrations
     case launchAtStartup
     case showWindowAtLogin
     case dockVisibility
     case accentColor
+    case snowfall
+    case summerSun
     case transcriptionSounds
     case automaticUpdates
     case analyticsPrivacy
@@ -77,7 +80,7 @@ enum SettingsSearchTarget: Hashable {
 
     var section: SettingsSection {
         switch self {
-        case .fluidMeet:
+        case .fluidMeet, .meetingIntegrations:
             return .fluidMeet
 
         case .general,
@@ -85,6 +88,8 @@ enum SettingsSearchTarget: Hashable {
              .showWindowAtLogin,
              .dockVisibility,
              .accentColor,
+             .snowfall,
+             .summerSun,
              .automaticUpdates:
             return .general
 
@@ -92,11 +97,8 @@ enum SettingsSearchTarget: Hashable {
              .transcriptionSounds,
              .analyticsPrivacy,
              .microphonePermission,
-             .activationMode,
-             .holdSpaceToMute,
              .copyToClipboard,
              .textInsertionMode,
-             .spokenSend,
              .transcriptionHistory,
              .audioHistory,
              .audioStorage,
@@ -112,7 +114,8 @@ enum SettingsSearchTarget: Hashable {
 
         case .shortcuts, .globalHotkey, .primaryDictationShortcuts,
              .commandModeShortcut, .editModeShortcut, .cancelRecordingShortcut,
-             .pasteLastTranscriptionShortcut, .meetingRecordingShortcut:
+             .pasteLastTranscriptionShortcut, .meetingRecordingShortcut,
+             .activationMode, .holdSpaceToMute, .spokenSend:
             return .shortcuts
 
         case .notifications, .aiEnhancementFailures, .microphoneChanges, .pasteCheck:
@@ -176,6 +179,7 @@ struct SettingsSearchAvailability {
     let savesAudioWithTranscriptionHistory: Bool
     let overlayAtBottom: Bool
     let privateAIAvailable: Bool
+    let seasonalTheme: SeasonalTheme.Kind?
 
     static var current: Self {
         let settings = SettingsStore.shared
@@ -185,7 +189,8 @@ struct SettingsSearchAvailability {
             savesTranscriptionHistory: settings.saveTranscriptionHistory,
             savesAudioWithTranscriptionHistory: settings.saveAudioWithTranscriptionHistory,
             overlayAtBottom: settings.overlayPosition == .bottom,
-            privateAIAvailable: PrivateAIProviderFeature.shared.isAvailable
+            privateAIAvailable: PrivateAIProviderFeature.shared.isAvailable,
+            seasonalTheme: SeasonalTheme.shared.current
         )
     }
 
@@ -202,6 +207,7 @@ struct SettingsSearchAvailability {
              .pasteLastTranscriptionShortcut,
              .meetingRecordingShortcut,
              .activationMode,
+             .holdSpaceToMute,
              .copyToClipboard,
              .textInsertionMode,
              .spokenSend,
@@ -210,8 +216,7 @@ struct SettingsSearchAvailability {
              .usageStreak,
              .skipSilentRecordings,
              .pauseMedia,
-             .dictionarySuggestions,
-             .analyticsPrivacy:
+             .dictionarySuggestions:
             return self.accessibilityEnabled
         case .audioStorage:
             return self.accessibilityEnabled &&
@@ -221,6 +226,10 @@ struct SettingsSearchAvailability {
             return self.overlayAtBottom
         case .dictationScreenContext:
             return self.privateAIAvailable
+        case .snowfall:
+            return self.seasonalTheme == .snow
+        case .summerSun:
+            return self.seasonalTheme == .summer
         default:
             return true
         }
@@ -260,6 +269,8 @@ enum SettingsSearchIndex {
             terms: ["menu bar only", "dock icon command tab cmd tab app switcher"]
         ),
         .init(target: .accentColor, title: "Accent Color", terms: ["appearance theme tint colour preset custom wheel picker"]),
+        .init(target: .snowfall, title: "Snowfall", terms: ["appearance snow winter holiday background animation"]),
+        .init(target: .summerSun, title: "Summer Sun", terms: ["appearance summer sunshine sunlight holiday background animation"]),
         .init(
             target: .transcriptionSounds,
             title: "Transcription Sounds",
@@ -272,8 +283,11 @@ enum SettingsSearchIndex {
         ),
         .init(
             target: .analyticsPrivacy,
-            title: "Share Detailed Anonymous Analytics",
-            terms: ["Analytics Privacy what we collect telemetry data active use weekly opt out"]
+            title: "Share daily usage and detailed analytics",
+            terms: [
+                "Share Analytics", "Share daily usage", "Share detailed analytics", "Share Detailed Anonymous Analytics",
+                "Privacy what we collect telemetry data active use weekly opt out chip RAM hardware GeoIP approximate location",
+            ]
         ),
 
         .init(target: .dictation, title: "Dictation", terms: ["typing transcription keyboard preferences"]),
@@ -302,7 +316,7 @@ enum SettingsSearchIndex {
             terms: ["reinsert recent text hotkey shortcut clipboard"]
         ),
         .init(target: .meetingRecordingShortcut, title: "Meeting Recording Shortcut", terms: ["FluidMeet start stop toggle recording keyboard hotkey"]),
-        .init(target: .activationMode, title: "Activation Mode", terms: ["hold toggle hotkey behavior"]),
+        .init(target: .activationMode, title: "Press Style", terms: ["activation mode hold toggle push to talk hotkey behavior"]),
         .init(target: .holdSpaceToMute, title: "Hold Space to Mute", terms: ["pause microphone spacebar resume silence"]),
         .init(
             target: .copyToClipboard,
@@ -317,7 +331,7 @@ enum SettingsSearchIndex {
         .init(
             target: .spokenSend,
             title: "Spoken Send",
-            terms: ["send immediately phrase command enter return submit voice"]
+            terms: ["send phrase stop automatically wait delay pause countdown seconds key command enter return submit voice auto-send"]
         ),
         .init(
             target: .transcriptionHistory,
@@ -403,7 +417,7 @@ enum SettingsSearchIndex {
         .init(
             target: .overlayPosition,
             title: "Overlay Position",
-            terms: ["recording indicator screen notch pill bottom location"]
+            terms: ["recording indicator screen notch panel pill top bottom location"]
         ),
         .init(
             target: .transcriptionPreviewLength,
@@ -695,18 +709,11 @@ struct SidebarSearchField: View {
                 .accessibilityLabel("Clear search")
             }
         }
-        .font(.system(size: 14))
+        .font(.fluidSystem(size: 14))
         .padding(.horizontal, self.theme.metrics.spacing.sm)
         .frame(height: 32)
-        .background(
-            RoundedRectangle(cornerRadius: self.theme.metrics.corners.sm, style: .continuous)
-                .fill(Color.primary.opacity(0.08))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: self.theme.metrics.corners.sm, style: .continuous)
-                .strokeBorder(self.isFocused ? self.theme.palette.accent : .clear, lineWidth: 2)
-                .allowsHitTesting(false)
-        )
+        // The look's input surface: grey fill, a hairline edge while focused, no colored ring.
+        .fluidFieldChrome(isFocused: self.isFocused, padding: 0)
     }
 
     static func owns(_ editor: NSTextView, in window: NSWindow) -> Bool {
@@ -757,7 +764,7 @@ private struct SidebarSearchInput: NSViewRepresentable {
         searchField.focusRingType = .none
         (searchField.cell as? NSSearchFieldCell)?.searchButtonCell = nil
         (searchField.cell as? NSSearchFieldCell)?.cancelButtonCell = nil
-        searchField.font = .systemFont(ofSize: 14)
+        searchField.font = .fluidSystemFont(ofSize: 14)
         searchField.identifier = Self.identifier
         searchField.setAccessibilityLabel(self.placeholder)
         context.coordinator.observeFocusRequests(for: searchField)
@@ -838,6 +845,9 @@ private struct SidebarSearchInput: NSViewRepresentable {
             guard commandSelector == #selector(NSResponder.cancelOperation(_:)) else {
                 return self.parent.onCommand(commandSelector)
             }
+            // Escape clears the text first. With nothing left to clear, the owner may use it,
+            // for example to close the popup this field sits in.
+            if control.stringValue.isEmpty, self.parent.onCommand(commandSelector) { return true }
             textView.string = ""
             control.stringValue = ""
             self.parent.text = ""

@@ -5,13 +5,12 @@
 //  Navigation state shared by the main app and settings sidebars.
 //
 
+import CoreGraphics
 import Foundation
 
-enum SidebarItem: Hashable {
+enum SidebarItem: Hashable, CaseIterable {
     case welcome
-    case voiceEngine
-    case aiEnhancements
-    case cleanupStyles
+    case models
     case fileTranscription
     case meetingTranscription
     case customDictionary
@@ -22,12 +21,20 @@ enum SidebarItem: Hashable {
     case commandMode
     case rewriteMode
 
+    static let prewarmedPages: [SidebarItem] = [
+        .fileTranscription, .meetingTranscription,
+        .customDictionary, .stats, .history, .changelog, .commandMode,
+    ]
+
+    /// Pages that already show today's words and time saved, so the toolbar doesn't repeat them.
+    var showsTodaySummary: Bool {
+        self == .welcome || self == .stats
+    }
+
     var title: String {
         switch self {
         case .welcome: "Dashboard"
-        case .voiceEngine: "Voice Engine"
-        case .aiEnhancements: "AI Settings"
-        case .cleanupStyles: "Cleanup Styles"
+        case .models: "Speech & AI"
         case .fileTranscription: "File Transcription"
         case .meetingTranscription: "FluidMeet"
         case .customDictionary: "Custom Dictionary"
@@ -41,15 +48,16 @@ enum SidebarItem: Hashable {
     }
 }
 
-/// Read-only projection; changing chrome cannot navigate or alter a page's state.
-struct AppPagePresentation: Equatable {
-    let title: String
-    let showsPageActions: Bool
-
-    init(destination: SidebarItem?, settings: SettingsNavigationState) {
-        self.title = settings.selectedSection?.title ?? (destination ?? .welcome).title
-        self.showsPageActions = !settings.isPresented
-    }
+enum ModelsSection: Equatable {
+    case speechPicker
+    case speechPreview(SettingsStore.SpeechModel)
+    case cleanupPicker
+    case cleanupPreview(String)
+    case cleanupManagement
+    case overview
+    case cloudProviders
+    case cleanupStyles
+    case editMode
 }
 
 enum SettingsSection: String, CaseIterable, Identifiable, Hashable {
@@ -71,7 +79,7 @@ enum SettingsSection: String, CaseIterable, Identifiable, Hashable {
     var title: String {
         switch self {
         case .general: return "General"
-        case .fluidMeet: return "FluidMeet Settings"
+        case .fluidMeet: return "FluidMeet"
         case .dictation: return "Dictation"
         case .dictationFormatting: return "Dictation Formatting"
         case .shortcuts: return "Shortcuts"
@@ -126,4 +134,9 @@ struct SettingsNavigationState: Equatable {
     mutating func leaveForApp() {
         self.selectedSection = nil
     }
+}
+
+/// Settings' own column inside the shared pop-up size (`FluidPopupLayout`).
+enum SettingsPopupLayout {
+    static let sidebarWidth: CGFloat = 220
 }

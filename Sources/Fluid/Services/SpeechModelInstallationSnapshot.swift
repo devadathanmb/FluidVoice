@@ -9,16 +9,18 @@ import FluidAudio
 final class SpeechModelInstallationSnapshot: ObservableObject {
     static let shared = SpeechModelInstallationSnapshot()
 
-    nonisolated enum State: Equatable, Sendable {
+    nonisolated enum State: Equatable {
         case checking, ready, failed
     }
 
-    nonisolated struct Probe: Sendable {
-        nonisolated enum Kind: Sendable {
+    nonisolated struct Probe {
+        nonisolated enum Kind {
             case builtIn
             case parakeet(ParakeetSpeechModelCatalog.Descriptor)
             case realtime(folder: String, requiredModels: [String])
             case cohere(ExternalCoreMLASRModelSpec, storedPath: String?)
+            case cohereV2(CohereV2SpeechModelCatalog.Descriptor, fastMode: Bool = false)
+            case indic
             case nemotron(folder: String)
             case whisper(file: String, expectedBytes: Int64)
             case unavailable
@@ -29,21 +31,32 @@ final class SpeechModelInstallationSnapshot: ObservableObject {
         var rejectedManifestHashes: Set<String> = []
     }
 
-    nonisolated struct ScanResult: Equatable, Sendable {
+    nonisolated struct ScanResult: Equatable {
         let installedIDs: Set<String>
+        let fastModeInstalledIDs: Set<String>
+        let cohereCoreMLInstalledIDs: Set<String>
         let updateAvailableIDs: Set<String>
         let installedArchiveHashes: [String: String]
         let installedManifestHashes: [String: String]
 
-        init(installedIDs: Set<String>, updateAvailableIDs: Set<String> = [], installedArchiveHashes: [String: String] = [:], installedManifestHashes: [String: String] = [:]) {
+        init(
+            installedIDs: Set<String>,
+            fastModeInstalledIDs: Set<String> = [],
+            cohereCoreMLInstalledIDs: Set<String> = [],
+            updateAvailableIDs: Set<String> = [],
+            installedArchiveHashes: [String: String] = [:],
+            installedManifestHashes: [String: String] = [:]
+        ) {
             self.installedIDs = installedIDs
+            self.fastModeInstalledIDs = fastModeInstalledIDs
+            self.cohereCoreMLInstalledIDs = cohereCoreMLInstalledIDs
             self.updateAvailableIDs = updateAvailableIDs
             self.installedArchiveHashes = installedArchiveHashes
             self.installedManifestHashes = installedManifestHashes
         }
     }
 
-    nonisolated struct Value: Equatable, Sendable {
+    nonisolated struct Value: Equatable {
         let state: State
         let result: ScanResult
         let latestDescriptors: [String: ParakeetSpeechModelCatalog.Descriptor]
@@ -52,14 +65,37 @@ final class SpeechModelInstallationSnapshot: ObservableObject {
     typealias Scanner = @Sendable ([Probe]) async throws -> Set<String>
     typealias ResultScanner = @Sendable ([Probe]) async throws -> ScanResult
     @Published private(set) var value = Value(state: .checking, result: ScanResult(installedIDs: []), latestDescriptors: [:])
-    var installedIDs: Set<String> { self.value.result.installedIDs }
-    var updateAvailableIDs: Set<String> { self.value.result.updateAvailableIDs }
-    var installedArchiveHashes: [String: String] { self.value.result.installedArchiveHashes }
-    var installedManifestHashes: [String: String] { self.value.result.installedManifestHashes }
-    var latestDescriptors: [String: ParakeetSpeechModelCatalog.Descriptor] { self.value.latestDescriptors }
-    var state: State { self.value.state }
-    var isChecking: Bool { self.state == .checking }
-    var canUseModelActions: Bool { self.state == .ready }
+    var installedIDs: Set<String> {
+        self.value.result.installedIDs
+    }
+
+    var updateAvailableIDs: Set<String> {
+        self.value.result.updateAvailableIDs
+    }
+
+    var installedArchiveHashes: [String: String] {
+        self.value.result.installedArchiveHashes
+    }
+
+    var installedManifestHashes: [String: String] {
+        self.value.result.installedManifestHashes
+    }
+
+    var latestDescriptors: [String: ParakeetSpeechModelCatalog.Descriptor] {
+        self.value.latestDescriptors
+    }
+
+    var state: State {
+        self.value.state
+    }
+
+    var isChecking: Bool {
+        self.state == .checking
+    }
+
+    var canUseModelActions: Bool {
+        self.state == .ready
+    }
 
     private let capture: @MainActor () -> [Probe]
     private let scanner: ResultScanner
@@ -85,8 +121,41 @@ final class SpeechModelInstallationSnapshot: ObservableObject {
         }
     }
 
-    func isInstalled(modelID: String) -> Bool { self.installedIDs.contains(modelID) }
-    func isUpdateAvailable(modelID: String) -> Bool { self.updateAvailableIDs.contains(modelID) }
+    func isInstalled(modelID: String) -> Bool {
+        self.installedIDs.contains(modelID)
+    }
+
+    /// A completed download refreshes this snapshot before returning. Old IDs in
+    /// the checking state are for display only.
+    func waitForInstalledModel(_ modelID: String) async -> Bool {
+        if self.isChecking {
+            for await _ in self.$value.first(where: { $0.state != .checking }).values {
+                break
+            }
+        }
+        return !Task.isCancelled && self.canUseModelActions && self.isInstalled(modelID: modelID)
+    }
+
+    func usesFastMode(for model: SettingsStore.SpeechModel) -> Bool {
+        guard let descriptor = model.cohereV2Descriptor else { return false }
+        return descriptor.prefersFastMode(
+            saved: SettingsStore.shared.cohereV2FastModePreference(for: model),
+            supported: CohereV2SpeechModelCatalog.fastModeIsSupported,
+            metalInstalled: self.value.result.fastModeInstalledIDs.contains(model.id),
+            coreMLInstalled: self.value.result.cohereCoreMLInstalledIDs.contains(model.id)
+        )
+    }
+
+    func downloadSize(for model: SettingsStore.SpeechModel) -> String {
+        if self.usesFastMode(for: model), let metal = model.cohereV2Descriptor?.metal {
+            return ByteCountFormatter.string(fromByteCount: metal.expectedDownloadBytes, countStyle: .file)
+        }
+        return self.latestDescriptors[model.id]?.downloadSize ?? model.downloadSize
+    }
+
+    func isUpdateAvailable(modelID: String) -> Bool {
+        self.updateAvailableIDs.contains(modelID)
+    }
 
     /// A display/profile key lookup only; it never starts download or reads disk.
     func installedDescriptor(for model: SettingsStore.SpeechModel) -> ParakeetSpeechModelCatalog.Descriptor? {
@@ -161,6 +230,8 @@ final class SpeechModelInstallationSnapshot: ObservableObject {
             let kind: Probe.Kind
             if let descriptor = CompactSpeechModelReleaseCatalog.shared.descriptor(for: model) ?? model.parakeetDescriptor {
                 kind = .parakeet(descriptor)
+            } else if let descriptor = model.cohereV2Descriptor {
+                kind = .cohereV2(descriptor, fastMode: SettingsStore.shared.cohereV2FastModePreference(for: model) != false && CohereV2SpeechModelCatalog.fastModeIsSupported)
             } else if let spec = model.externalCoreMLSpec {
                 kind = .cohere(spec, storedPath: SettingsStore.shared.storedExternalCoreMLArtifactsPath(for: model))
             } else if let file = model.whisperModelFile {
@@ -175,6 +246,8 @@ final class SpeechModelInstallationSnapshot: ObservableObject {
                     #else
                     kind = .unavailable
                     #endif
+                case .indic:
+                    kind = .indic
                 case .nemotronOffline:
                     kind = .nemotron(folder: "nemotron-3.5-asr-offline-6bit-CoreML")
                 case .nemotronStreaming, .nemotronStreaming320:
@@ -193,6 +266,8 @@ final class SpeechModelInstallationSnapshot: ObservableObject {
 
     @concurrent static func scanResult(_ probes: [Probe], cachesDirectory: URL? = nil, modelsDirectory: URL? = nil) async throws -> ScanResult {
         var installed: Set<String> = []
+        var fastModeInstalled: Set<String> = []
+        var cohereCoreMLInstalled: Set<String> = []
         var updates: Set<String> = []
         var hashes: [String: String] = [:]
         var manifests: [String: String] = [:]
@@ -238,6 +313,16 @@ final class SpeechModelInstallationSnapshot: ObservableObject {
             case let .cohere(spec, storedPath):
                 let directory = storedPath.map { URL(fileURLWithPath: $0, isDirectory: true) } ?? spec.defaultCacheDirectory
                 exists = directory.map { spec.validatesInstalledArtifacts(at: $0) } ?? false
+            case let .cohereV2(descriptor, fastMode):
+                if let models, let metal = descriptor.metal, metal.artifactsAreComplete(at: metal.cacheDirectory(in: models)) {
+                    fastModeInstalled.insert(probe.modelID)
+                }
+                if let models, descriptor.artifactsAreComplete(at: descriptor.cacheDirectory(in: models)) {
+                    cohereCoreMLInstalled.insert(probe.modelID)
+                }
+                exists = (fastMode && fastModeInstalled.contains(probe.modelID)) || cohereCoreMLInstalled.contains(probe.modelID)
+            case .indic:
+                exists = IndicArchive.shared.isInstalled(in: models)
             case let .nemotron(folder):
                 #if arch(arm64)
                 exists = caches.map { NemotronProvider.artifactsAreComplete(at: $0.appendingPathComponent(folder, isDirectory: true)) } ?? false
@@ -254,6 +339,6 @@ final class SpeechModelInstallationSnapshot: ObservableObject {
             if exists { installed.insert(probe.modelID) }
         }
         try Task.checkCancellation()
-        return ScanResult(installedIDs: installed, updateAvailableIDs: updates, installedArchiveHashes: hashes, installedManifestHashes: manifests)
+        return ScanResult(installedIDs: installed, fastModeInstalledIDs: fastModeInstalled, cohereCoreMLInstalledIDs: cohereCoreMLInstalled, updateAvailableIDs: updates, installedArchiveHashes: hashes, installedManifestHashes: manifests)
     }
 }

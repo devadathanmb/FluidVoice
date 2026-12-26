@@ -10,7 +10,7 @@
 - AX is still required for cross-app text selection, focus capture/restoration, typing, and paste insertion. `TypingService` and `TextSelectionService` must stop when `AXIsProcessTrusted()` is false.
 - Clipboard copying is independent of AX and uses `NSPasteboard` through `ClipboardService`. `Copy to Clipboard` is the no-AX handoff; it does not insert text into another app.
 - AI post-processing failure delivers the raw transcript (typed when possible, always copied to the clipboard), posts a notification, and closes the overlay. Never leave an AI-failure card in the dictation overlay.
-- Without AX, completed dictation uses clipboard-only delivery, not a failed paste attempt or an Accessibility warning. Keep sandbox/history-only output free of clipboard side effects, and do not arm Spoken Send without AX.
+- Without AX, completed dictation uses clipboard-only delivery, not a failed paste attempt or an Accessibility warning. Keep sandbox/history-only output free of clipboard side effects, and do not arm Spoken Send or per-shortcut Auto-send without AX.
 
 ## Local AI Post-Processing
 
@@ -36,10 +36,10 @@
 - Preserve Carbon action-ID namespaces, duplicate-candidate reporting, and press coalescing in `Sources/Fluid/Models/CarbonHotKeySupport.swift`.
 - When FluidVoice is active without AX, local key-down and key-up events must route through `handleFocusedAppPrimaryShortcut`. The local and Carbon paths share press tracking to prevent missed or duplicate triggers.
 - Registered Carbon chords arrive in AppKit as `.systemDefined` hotkey events, not ordinary key-down/up. Keep the signature-checked native-event bridge and use the same dispatcher target for permanent and transient registrations.
-- Multiple window roots can create managers. Give each manager a distinct Carbon owner signature while retaining action-ID namespaces; return `eventNotHandledErr` for unowned events and remove the handler if registration fails. A failed newer manager must never swallow an older manager's shortcuts.
+- `AppServices.hotkeyManager` is the one manager all windows share; windows bind their callbacks through `preferWindowActions`. Tests and previews can still create more, so give each manager a distinct Carbon owner signature while retaining action-ID namespaces; return `eventNotHandledErr` for unowned events and remove the handler if registration fails. A failed newer manager must never swallow an older manager's shortcuts.
 - Local events must not depend on `NSApp.isActive`, which can lag window changes. Recover missed Carbon releases from physical state, using modifier release when raw key state is unavailable without Input Monitoring. Retain event timestamps so delayed local/Carbon duplicates cannot replay a completed press.
 - Escape is a transient Carbon registration while recording or cancellable stop/post-processing is active. Unregister it and clear its press state once both end so idle apps receive Escape normally and later recordings can register it again.
-- The 10-second AI enhancement timeout covers generation only. Local model loading runs first as the request's `prepare` step under its own 60-second cap.
+- The 10-second AI enhancement timeout covers generation only. Local model loading runs first as the request's `prepare` step under its own 60-second cap, through `loadModelForFinalDictation`; `prewarmDictation` is speculative and skipped while the GPU is busy.
 - Escape during AI enhancement must cancel the request and release the foreground stop gates without waiting for provider acknowledgement. Invalidate previews and ignore late results; preserve raw History when enabled. Do not release ASR capture/finalization safety gates early.
 - Migrate Right Option to Control-Option-Space only for the exact old persisted default. Never replace a customized shortcut; see `CarbonPrimaryShortcutDefaultMigrated` in `SettingsStore`.
 

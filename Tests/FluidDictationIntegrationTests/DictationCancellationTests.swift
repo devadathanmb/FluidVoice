@@ -434,7 +434,7 @@ final class DictationCancellationTests: XCTestCase {
         }
         let registered = expectation(description: "Real Carbon fallback registered")
         var didRegister = false
-        manager.setAvailabilityDidChange { availability in
+        let availabilityObserver = manager.$availability.sink { availability in
             if availability.arePrimaryShortcutsActive, !didRegister {
                 didRegister = true
                 registered.fulfill()

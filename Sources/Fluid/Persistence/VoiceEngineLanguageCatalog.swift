@@ -15,12 +15,26 @@ struct VoiceEngineLanguage: Identifiable, Equatable {
 }
 
 struct VoiceEngineLanguageRoute: Identifiable, Equatable {
-    enum LanguageBinding: Equatable {
+    enum LanguageBinding: Hashable, Identifiable {
         case automatic
         case appleSpeech(localeIdentifier: String)
         case cohere(SettingsStore.CohereLanguage)
+        case cohereV2(SettingsStore.CohereV2Language)
+        case indic(IndicLanguage, IndicScript)
         case nemotron(SettingsStore.NemotronLanguage)
-        case whisper(languageCode: String)
+        case whisper(languageCode: String?)
+
+        var title: String {
+            switch self {
+            case .automatic, .cohereV2(.auto), .nemotron(.auto), .whisper(nil): return "Detect automatically"
+            case let .cohere(language): return language.displayName
+            case let .cohereV2(language): return language.displayName
+            case let .indic(language, _): return VoiceEngineLanguageCatalog.displayName(forLanguageID: language.rawValue)
+            case let .nemotron(language): return language.compactDisplayName
+            case let .whisper(code?): return VoiceEngineLanguageCatalog.displayName(forLanguageID: code)
+            case let .appleSpeech(identifier): return Locale.current.localizedString(forIdentifier: identifier) ?? identifier
+            }
+        }
 
         var id: String {
             switch self {
@@ -30,10 +44,13 @@ struct VoiceEngineLanguageRoute: Identifiable, Equatable {
                 return "apple-\(localeIdentifier)"
             case let .cohere(language):
                 return "cohere-\(language.rawValue)"
+            case let .cohereV2(language):
+                return "cohere-v2-\(language.rawValue)"
+            case let .indic(language, script): return "indic-\(language.rawValue)-\(script.rawValue)"
             case let .nemotron(language):
                 return "nemotron-\(language.rawValue)"
             case let .whisper(languageCode):
-                return "whisper-\(languageCode)"
+                return "whisper-\(languageCode ?? "auto")"
             }
         }
     }
@@ -108,6 +125,92 @@ enum VoiceEngineLanguageCatalog {
         self.allLanguages(availableModels: availableModels).first { $0.id == id }
     }
 
+    /// Display name for a language ID without walking any routes; falls back to the system name.
+    static func displayName(forLanguageID id: String) -> String {
+        self.languageDefinitions.first { $0.id == id }?.displayName
+            ?? Locale(identifier: "en").localizedString(forLanguageCode: id)
+            ?? id
+    }
+
+    /// Every language a model can transcribe, derived from the same routes onboarding uses.
+    static func languages(
+        supportedBy model: SettingsStore.SpeechModel,
+        availableModels: [SettingsStore.SpeechModel] = SettingsStore.SpeechModel.availableModels
+    ) -> [VoiceEngineLanguage] {
+        guard availableModels.contains(model) else { return [] }
+        return self.languagesByModel[model] ?? []
+    }
+
+    private static let languagesByModel: [SettingsStore.SpeechModel: [VoiceEngineLanguage]] = {
+        var result: [SettingsStore.SpeechModel: [VoiceEngineLanguage]] = [:]
+        for language in Self.languageDefinitions {
+            for route in Self.routeCandidates(for: language) {
+                result[route.model, default: []].append(language)
+            }
+        }
+        return result
+    }()
+
+    /// The dictation picker reads the same preference the selected provider will use.
+    static func binding(for model: SettingsStore.SpeechModel, settings: SettingsStore) -> VoiceEngineLanguageRoute.LanguageBinding {
+        if model.isWhisperModel { return .whisper(languageCode: settings.selectedWhisperLanguageCode) }
+        switch model {
+        case .indic: return .indic(settings.selectedIndicLanguage, settings.selectedIndicScript)
+        case .appleSpeech, .appleSpeechAnalyzer: return .appleSpeech(localeIdentifier: settings.selectedAppleSpeechLocaleIdentifier)
+        case .cohereTranscribeSixBit: return .cohere(settings.selectedCohereLanguage)
+        case .cohereV2, .cohereV2Nano: return .cohereV2(settings.selectedCohereV2Language)
+        case .nemotronOffline, .nemotronStreaming, .nemotronStreaming320: return .nemotron(settings.selectedNemotronLanguage)
+        default: return .automatic
+        }
+    }
+
+    static func dictationChoices(for model: SettingsStore.SpeechModel) async -> [VoiceEngineLanguageRoute.LanguageBinding] {
+        typealias Binding = VoiceEngineLanguageRoute.LanguageBinding
+        if model.isWhisperModel {
+            return [.whisper(languageCode: nil)] + self.whisperLanguages.sorted { $0.displayName < $1.displayName }.map { .whisper(languageCode: $0.id) }
+        }
+        switch model {
+        case .indic: return IndicLanguage.allCases.map { .indic($0, .native) }
+        case .cohereTranscribeSixBit: return SettingsStore.CohereLanguage.allCases.map(Binding.cohere)
+        case .cohereV2, .cohereV2Nano: return SettingsStore.CohereV2Language.allCases.map(Binding.cohereV2)
+        case .nemotronOffline, .nemotronStreaming, .nemotronStreaming320: return SettingsStore.NemotronLanguage.allCases.map(Binding.nemotron)
+        case .appleSpeech, .appleSpeechAnalyzer:
+            let identifiers: [String]
+            if model == .appleSpeechAnalyzer, #available(macOS 26, *) {
+                identifiers = await AppleSpeechAnalyzerProvider.supportedLocaleIdentifiers()
+            } else {
+                identifiers = Array(await self.loadLegacyAppleLocaleIDs())
+            }
+            return self.appleSpeechLocaleOptions(identifiers: identifiers).map { .appleSpeech(localeIdentifier: $0.id) }
+        default: return []
+        }
+    }
+
+    /// The language the selected model's own setting fixes, or nil when the model detects it.
+    static func boundLanguageID(settings: SettingsStore) -> String? {
+        switch self.binding(for: settings.selectedSpeechModel, settings: settings) {
+        case .automatic, .cohereV2(.auto), .nemotron(.auto): return nil
+        case let .whisper(code): return code
+        case let .appleSpeech(identifier): return Locale(identifier: identifier).language.languageCode?.identifier
+        case let .cohere(language): return language.rawValue
+        case let .cohereV2(language): return language.rawValue
+        case let .indic(language, _): return language.rawValue
+        case let .nemotron(language): return self.languageID(forNemotronLanguage: language)
+        }
+    }
+
+    /// The language the model pickers start from: the selected model's own language setting when
+    /// it has one, otherwise the language the user chose.
+    static func preferredLanguageID(
+        settings: SettingsStore,
+        availableModels: [SettingsStore.SpeechModel] = SettingsStore.SpeechModel.availableModels
+    ) -> String {
+        if let bound = self.boundLanguageID(settings: settings), self.language(id: bound, availableModels: availableModels) != nil {
+            return bound
+        }
+        return settings.onboardingSelectedLanguageID
+    }
+
     static var whisperLanguages: [VoiceEngineLanguage] {
         self.languageDefinitions.filter { self.whisperLanguageCode(for: $0.id) != nil }
     }
@@ -139,7 +242,11 @@ enum VoiceEngineLanguageCatalog {
         settings.onboardingSelectedLanguageID = route.language.id
         settings.selectedSpeechModel = route.model
 
-        switch route.binding {
+        self.apply(route.binding, to: settings)
+    }
+
+    static func apply(_ binding: VoiceEngineLanguageRoute.LanguageBinding, to settings: SettingsStore) {
+        switch binding {
         case .automatic:
             break
         case let .whisper(languageCode):
@@ -148,6 +255,11 @@ enum VoiceEngineLanguageCatalog {
             settings.selectedAppleSpeechLocaleIdentifier = localeIdentifier
         case let .cohere(language):
             settings.selectedCohereLanguage = language
+        case let .cohereV2(language):
+            settings.selectedCohereV2Language = language
+        case let .indic(language, script):
+            settings.selectedIndicLanguage = language
+            settings.selectedIndicScript = script
         case let .nemotron(language):
             settings.selectedNemotronLanguage = language
         }
@@ -168,8 +280,17 @@ enum VoiceEngineLanguageCatalog {
             routes.append(Self.route(language, .fluidParakeetPro, .automatic))
         }
 
+        if let indic = IndicLanguage(rawValue: language.id) {
+            routes.append(Self.route(language, .indic, .indic(indic, .native)))
+        }
+
         if let cohereLanguage = Self.cohereLanguage(for: language.id) {
             routes.append(Self.route(language, .cohereTranscribeSixBit, .cohere(cohereLanguage)))
+        }
+
+        if let cohereV2Language = Self.cohereV2Language(for: language.id) {
+            routes.append(Self.route(language, .cohereV2, .cohereV2(cohereV2Language)))
+            routes.append(Self.route(language, .cohereV2Nano, .cohereV2(cohereV2Language)))
         }
 
         if let nemotronLanguage = Self.nemotronLanguage(for: language.id) {
@@ -181,6 +302,10 @@ enum VoiceEngineLanguageCatalog {
             for model in Self.whisperModelOrder {
                 routes.append(Self.route(language, model, .whisper(languageCode: whisperLanguageCode)))
             }
+        }
+
+        if Self.qwenLanguageIDs.contains(language.id) {
+            routes.append(Self.route(language, .qwen3Asr17B, .automatic))
         }
 
         if let appleSpeechAnalyzerLocale = Self.appleSpeechAnalyzerLocaleIdentifier(for: language.id) {
@@ -204,6 +329,11 @@ enum VoiceEngineLanguageCatalog {
 
     private static func cohereLanguage(for languageID: String) -> SettingsStore.CohereLanguage? {
         self.cohereLanguageMap[languageID]
+    }
+
+    private static func cohereV2Language(for languageID: String) -> SettingsStore.CohereV2Language? {
+        guard languageID != SettingsStore.CohereV2Language.auto.rawValue else { return nil }
+        return SettingsStore.CohereV2Language(rawValue: languageID)
     }
 
     private static func nemotronLanguage(for languageID: String) -> SettingsStore.NemotronLanguage? {
@@ -242,6 +372,13 @@ enum VoiceEngineLanguageCatalog {
     ]
 
     nonisolated static let parakeetV3LanguageIDs = Set(ParakeetSpeechModelCatalog.v3.supportedLanguageCodes)
+
+    /// Qwen3-ASR's 30 recognition languages in this catalog's IDs (Qwen calls Filipino "fil"; Cantonese has no entry here).
+    nonisolated static let qwenLanguageIDs: Set<String> = [
+        "ar", "cs", "da", "de", "el", "en", "es", "fa", "fi", "fr",
+        "hi", "hu", "id", "it", "ja", "ko", "mk", "ms", "nl", "pl",
+        "pt", "ro", "ru", "sv", "th", "tl", "tr", "vi", "zh",
+    ]
 
     private static let cohereLanguageMap: [String: SettingsStore.CohereLanguage] = [
         "ar": .arabic,
@@ -337,7 +474,11 @@ enum VoiceEngineLanguageCatalog {
         "zh": ["zh-CN", "zh-TW", "zh-HK"],
     ]
 
-    private static let legacyAppleLocaleIDs: Set<String> = {
+    nonisolated static func loadLegacyAppleLocaleIDs() async -> Set<String> {
+        await Task.detached(priority: .userInitiated) { Self.legacyAppleLocaleIDs }.value
+    }
+
+    private nonisolated static let legacyAppleLocaleIDs: Set<String> = {
         #if canImport(Speech)
         if #available(macOS 10.15, *) {
             return Set(SFSpeechRecognizer.supportedLocales().map { Self.normalizedLocaleIdentifier($0.identifier) })
@@ -346,7 +487,7 @@ enum VoiceEngineLanguageCatalog {
         return []
     }()
 
-    private static func normalizedLocaleIdentifier(_ identifier: String) -> String {
+    private nonisolated static func normalizedLocaleIdentifier(_ identifier: String) -> String {
         identifier.replacingOccurrences(of: "_", with: "-")
     }
 
@@ -377,12 +518,24 @@ enum VoiceEngineLanguageCatalog {
         Self.language("af", "Afrikaans"),
         Self.language("am", "Amharic"),
         Self.language("ar", "Arabic", aliases: ["Arab"]),
-        Self.language("as", "Assamese"),
+        Self.language("as", "Assamese", aliases: ["অসমীয়া"]),
         Self.language("az", "Azerbaijani"),
         Self.language("ba", "Bashkir"),
         Self.language("be", "Belarusian"),
+        Self.language("bhb", "Bhili", aliases: ["भीली"]),
+        Self.language("bho", "Bhojpuri", aliases: ["भोजपुरी"]),
+        Self.language("brx", "Bodo", aliases: ["बर’"]),
         Self.language("bg", "Bulgarian"),
-        Self.language("bn", "Bengali", aliases: ["Bangla"]),
+        Self.language("bn", "Bengali", aliases: ["বাংলা", "Bangla"]),
+        Self.language("hne", "Chhattisgarhi", aliases: ["छत्तीसगढ़ी"]),
+        Self.language("doi", "Dogri", aliases: ["डोगरी"]),
+        Self.language("bgc", "Haryanvi", aliases: ["हरियाणवी"]),
+        Self.language("ks", "Kashmiri", aliases: ["کٲشُر"]),
+        Self.language("kok", "Konkani", aliases: ["कोंकणी"]),
+        Self.language("mai", "Maithili", aliases: ["मैथिली"]),
+        Self.language("mni", "Manipuri", aliases: ["ꯃꯤꯇꯩꯂꯣꯟ"]),
+        Self.language("or", "Odia", aliases: ["ଓଡ଼ିଆ"]),
+        Self.language("sat", "Santali", aliases: ["ᱥᱟᱱᱛᱟᱲᱤ"]),
         Self.language("bo", "Tibetan"),
         Self.language("br", "Breton"),
         Self.language("bs", "Bosnian"),
@@ -401,11 +554,11 @@ enum VoiceEngineLanguageCatalog {
         Self.language("fo", "Faroese"),
         Self.language("fr", "French"),
         Self.language("gl", "Galician"),
-        Self.language("gu", "Gujarati"),
+        Self.language("gu", "Gujarati", aliases: ["ગુજરાતી"]),
         Self.language("ha", "Hausa"),
         Self.language("haw", "Hawaiian"),
         Self.language("he", "Hebrew"),
-        Self.language("hi", "Hindi"),
+        Self.language("hi", "Hindi", aliases: ["हिन्दी"]),
         Self.language("hr", "Croatian"),
         Self.language("ht", "Haitian Creole"),
         Self.language("hu", "Hungarian"),
@@ -418,7 +571,7 @@ enum VoiceEngineLanguageCatalog {
         Self.language("ka", "Georgian"),
         Self.language("kk", "Kazakh"),
         Self.language("km", "Khmer"),
-        Self.language("kn", "Kannada"),
+        Self.language("kn", "Kannada", aliases: ["ಕನ್ನಡ"]),
         Self.language("ko", "Korean"),
         Self.language("la", "Latin"),
         Self.language("lb", "Luxembourgish"),
@@ -429,25 +582,25 @@ enum VoiceEngineLanguageCatalog {
         Self.language("mg", "Malagasy"),
         Self.language("mi", "Maori"),
         Self.language("mk", "Macedonian"),
-        Self.language("ml", "Malayalam"),
+        Self.language("ml", "Malayalam", aliases: ["മലയാളം"]),
         Self.language("mn", "Mongolian"),
-        Self.language("mr", "Marathi"),
+        Self.language("mr", "Marathi", aliases: ["मराठी"]),
         Self.language("ms", "Malay"),
         Self.language("mt", "Maltese"),
         Self.language("my", "Myanmar", aliases: ["Burmese"]),
-        Self.language("ne", "Nepali"),
+        Self.language("ne", "Nepali", aliases: ["नेपाली"]),
         Self.language("nl", "Dutch"),
         Self.language("nn", "Norwegian Nynorsk"),
         Self.language("no", "Norwegian", aliases: ["Norwegian Bokmal"]),
         Self.language("oc", "Occitan"),
-        Self.language("pa", "Punjabi"),
+        Self.language("pa", "Punjabi", aliases: ["ਪੰਜਾਬੀ"]),
         Self.language("pl", "Polish"),
         Self.language("ps", "Pashto"),
         Self.language("pt", "Portuguese"),
         Self.language("ro", "Romanian", aliases: ["Moldavian", "Moldovan"]),
         Self.language("ru", "Russian"),
-        Self.language("sa", "Sanskrit"),
-        Self.language("sd", "Sindhi"),
+        Self.language("sa", "Sanskrit", aliases: ["संस्कृतम्"]),
+        Self.language("sd", "Sindhi", aliases: ["سنڌي"]),
         Self.language("si", "Sinhala", aliases: ["Sinhalese"]),
         Self.language("sk", "Slovak"),
         Self.language("sl", "Slovenian"),
@@ -458,8 +611,8 @@ enum VoiceEngineLanguageCatalog {
         Self.language("su", "Sundanese"),
         Self.language("sv", "Swedish"),
         Self.language("sw", "Swahili"),
-        Self.language("ta", "Tamil"),
-        Self.language("te", "Telugu"),
+        Self.language("ta", "Tamil", aliases: ["தமிழ்"]),
+        Self.language("te", "Telugu", aliases: ["తెలుగు"]),
         Self.language("tg", "Tajik"),
         Self.language("th", "Thai"),
         Self.language("tk", "Turkmen"),
@@ -467,7 +620,7 @@ enum VoiceEngineLanguageCatalog {
         Self.language("tr", "Turkish"),
         Self.language("tt", "Tatar"),
         Self.language("uk", "Ukrainian"),
-        Self.language("ur", "Urdu"),
+        Self.language("ur", "Urdu", aliases: ["اردو"]),
         Self.language("uz", "Uzbek"),
         Self.language("vi", "Vietnamese"),
         Self.language("yi", "Yiddish"),

@@ -8,7 +8,7 @@ import Foundation
 /// Every ambiguity resolves to no prompt: a false negative here is free, a false positive is not.
 @MainActor
 final class MeetingAutoDetector {
-    // Explicitly nonisolated: on macOS 15.4+ the synthesized main-actor deinit can abort until the OS runtime has the fix (swiftlang/swift#88036).
+    /// Explicitly nonisolated: on macOS 15.4+ the synthesized main-actor deinit can abort until the OS runtime has the fix (swiftlang/swift#88036).
     nonisolated deinit {}
 
     // MARK: - Tunables (Phase A plan v2)
@@ -38,6 +38,7 @@ final class MeetingAutoDetector {
         var cta: PromptCTA = .record
         /// Browser tier only: the meeting service behind the tab, e.g. "Google Meet".
         var serviceName: String? = nil
+        var browserCallEvidence: String? = nil
     }
 
     static func serviceName(forEvidenceKey key: String) -> String? {
@@ -51,9 +52,9 @@ final class MeetingAutoDetector {
         return nil
     }
 
-    enum PromptCTA: String, Equatable, Sendable { case record, setup }
+    enum PromptCTA: String, Equatable { case record, setup }
 
-    enum Health: String, Equatable, Sendable {
+    enum Health: String, Equatable {
         case ready
         case zoomWindowTitleUnreadable
     }
@@ -254,6 +255,15 @@ final class MeetingAutoDetector {
                 await self.pollBrowserTabsIfDue(at: now, runGeneration: runGeneration)
                 guard self.isCurrentRun(runGeneration) else { return }
             }
+        } else {
+            // Unwatched, a Teams or Webex window can close unseen. Forget it so the next mic edge
+            // waits for a fresh snapshot instead of confirming on a window that may be gone.
+            for (pid, record) in self.records where record.hasLiveWindow && !Self.liveWindowIsCallEvidence(record) {
+                self.records[pid]?.hasLiveWindow = false
+                self.records[pid]?.windowEvidenceAt = nil
+                self.records[pid]?.windowEvidenceKey = nil
+                self.records[pid]?.windowEvidenceWindowID = nil
+            }
         }
         guard self.isCurrentRun(runGeneration) else { return }
         self.tick(at: self.clock.now())
@@ -264,7 +274,10 @@ final class MeetingAutoDetector {
     }
 
     private var shouldPollAudio: Bool {
-        self.isNativeDetectionEnabled() || self.watchedRecording != nil
+        // A snapshot costs dozens of CoreAudio and LaunchServices calls. With no native meeting
+        // app running and nothing being watched, nothing reads it, so skip it while idle.
+        (self.isNativeDetectionEnabled() && self.records.values.contains { $0.tier == .nativeTier1 })
+            || self.watchedRecording != nil
             || (self.recordingAwaitingCall != nil && self.isBrowserDetectionEnabled())
     }
 
@@ -274,11 +287,20 @@ final class MeetingAutoDetector {
         return watched.pid == record.pid && watched.bundleIdentifier == record.bundleIdentifier && watched.incarnation == record.incarnation
     }
 
+    /// Zoom's meeting-titled window and an in-call tab mean a call. Teams and Webex count any
+    /// window as live (see `matchingNativeWindow`) and keep one open all day.
+    private static func liveWindowIsCallEvidence(_ record: CandidateRecord) -> Bool {
+        record.tier == .browserTier2 || record.bundleIdentifier == "us.zoom.xos"
+    }
+
     private func shouldCollectEvidence(at now: Date) -> Bool {
         if self.watchedRecording != nil || self.recordingAwaitingCall != nil { return true }
         if !self.episodesByKey.isEmpty { return true }
         return self.records.values.contains { record in
-            record.hasLiveWindow || record.windowLostAt != nil
+            // windowLostAt is never cleared, so an old loss would keep window and tab reads
+            // running until the app quits. Past the episode-end window it says nothing new.
+            (record.hasLiveWindow && Self.liveWindowIsCallEvidence(record))
+                || record.windowLostAt.map { now.timeIntervalSince($0) <= Self.micReleaseEpisodeEndSeconds } == true
                 || record.audioEvidenceAt.map { now.timeIntervalSince($0) <= Self.confirmDeadlineSeconds } == true
         }
     }
@@ -823,7 +845,8 @@ final class MeetingAutoDetector {
             pid: pid,
             tier: episode.tier,
             cta: cta,
-            serviceName: Self.serviceName(forEvidenceKey: evidenceKey)
+            serviceName: Self.serviceName(forEvidenceKey: evidenceKey),
+            browserCallEvidence: evidenceKey.hasPrefix("url:") ? String(evidenceKey.dropFirst(4)) : nil
         ))
     }
 
@@ -1146,7 +1169,8 @@ final class MeetingAutoDetector {
         let hasExplicitBrowserEnd = watched.tier == .browserTier2 && watched.browserCallEndedAt != nil
         let stillTalking = !hasExplicitBrowserEnd && self.lastSpeechAt().map { now.timeIntervalSince($0) < Self.speechQuietSeconds } == true
         let evidenceUncertain = audioUnknown && !hasExplicitBrowserEnd && watched.appGoneAt == nil
-        let shouldAsk = askAt.map { now >= $0 } == true && !stillTalking && !evidenceUncertain && !watched.asked
+        let shouldAsk = askAt.map { now.timeIntervalSinceReferenceDate >= $0.timeIntervalSinceReferenceDate } == true
+            && !stillTalking && !evidenceUncertain && !watched.asked
         // An automatic stop requires continued evidence. Resume, fresh speech, or an unreadable
         // query cancels it; valid end evidence can offer a new full countdown later.
         let shouldWithdraw = watched.asked && (askAt == nil || stillTalking || evidenceUncertain)

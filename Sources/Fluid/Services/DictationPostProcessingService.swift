@@ -22,11 +22,25 @@ struct DictationProviderRoute: Equatable {
             return self.build(settings: settings, selectedProviderID: settings.selectedProviderID, configuredModel: nil)
         }
         let selection = settings.resolvedDictationPromptSelection(for: dictationSlot, appBundleID: appBundleID)
+        return self.resolve(
+            settings: settings,
+            selection: selection,
+            appBundleID: appBundleID,
+            verifiedPrivateModelID: PrivateAIProviderPromptFormat.verifiedModelID(settings: settings)
+        )
+    }
+
+    static func resolve(
+        settings: SettingsStore,
+        selection: SettingsStore.DictationPromptSelection,
+        appBundleID: String?,
+        verifiedPrivateModelID: @autoclosure () -> String?
+    ) -> Self {
         switch self.modelChoice(settings: settings, selection: selection, appBundleID: appBundleID) {
         case .none:
             return Self(providerID: "", providerKey: "", baseURL: "", model: "", apiKey: "")
         case .privateAI:
-            return self.privateAIRoute(settings: settings)
+            return self.privateAIRoute(verifiedModelID: verifiedPrivateModelID())
         case let .provider(providerID, model):
             return self.build(settings: settings, selectedProviderID: providerID, configuredModel: model)
         }
@@ -34,7 +48,7 @@ struct DictationProviderRoute: Equatable {
 
     /// Model routing without credentials or private-model installation checks.
     /// The overlay can snapshot this on main and resolve its display name off main.
-    enum ModelChoice: Equatable, Sendable {
+    enum ModelChoice: Equatable {
         case none
         case privateAI
         case provider(String, String?)
@@ -159,7 +173,11 @@ struct DictationProviderRoute: Equatable {
     }
 
     static func privateAIRoute(settings: SettingsStore) -> Self {
-        guard let modelID = PrivateAIProviderPromptFormat.verifiedModelID(settings: settings) else {
+        self.privateAIRoute(verifiedModelID: PrivateAIProviderPromptFormat.verifiedModelID(settings: settings))
+    }
+
+    private static func privateAIRoute(verifiedModelID: String?) -> Self {
+        guard let modelID = verifiedModelID else {
             return Self(providerID: "", providerKey: "", baseURL: "", model: "", apiKey: "")
         }
         return Self(
@@ -243,11 +261,6 @@ final class DictationPostProcessingService {
     }
 
     func process(_ inputText: String, dictationSlot: SettingsStore.DictationShortcutSlot = .primary) async throws -> Result {
-        guard let summaryActivity = MeetingSummaryActivityCoordinator.shared.beginProcessing() else {
-            throw MeetingModelResidencyError.busy
-        }
-        defer { MeetingSummaryActivityCoordinator.shared.endProcessing(summaryActivity) }
-
         let trimmed = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             return Result(text: "", providerID: SettingsStore.shared.selectedProviderID, model: "")
@@ -277,6 +290,11 @@ final class DictationPostProcessingService {
         if allowsPrivateAIRoute,
            resolved.usesPrivateAI || PrivateAIIntegrationService.shouldHandleDictation(model: resolved.model)
         {
+            // Only the local LLM is unloaded during an on-device meeting summary.
+            guard let summaryActivity = MeetingSummaryActivityCoordinator.shared.beginProcessing() else {
+                throw MeetingModelResidencyError.busy
+            }
+            defer { MeetingSummaryActivityCoordinator.shared.endProcessing(summaryActivity) }
             let response = try await PrivateAIIntegrationService.shared.enhanceDictation(
                 trimmed,
                 runtime: PrivateAIIntegrationService.RuntimeConfiguration(
@@ -294,7 +312,8 @@ final class DictationPostProcessingService {
                     appName: "",
                     bundleID: "",
                     windowTitle: "",
-                    appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
+                    appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
+                    dictationStyle: settings.cleanupMode(forApp: nil).fluidIntelligenceStyle
                 )
             )
             settings.recordFluidIntelligenceUse(output: response.outputText)

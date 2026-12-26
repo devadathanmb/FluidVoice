@@ -3,7 +3,7 @@ import Foundation
 import ZeppelinEmbed
 
 /// The sections a search result can belong to, in the order groups are shown.
-nonisolated enum AppSearchKind: CaseIterable, Sendable {
+nonisolated enum AppSearchKind: CaseIterable {
     case history, transcripts, chats, dictionary, prompts, vocabulary, punctuation, settings
 
     var title: String {
@@ -20,9 +20,9 @@ nonisolated enum AppSearchKind: CaseIterable, Sendable {
     }
 }
 
-nonisolated struct AppSearchHit: Identifiable, Equatable, Sendable {
+nonisolated struct AppSearchHit: Identifiable, Equatable {
     /// What to open when the row is chosen.
-    enum Target: Hashable, Sendable {
+    enum Target: Hashable {
         case history(UUID)
         case transcript(UUID)
         case chat(String)
@@ -44,7 +44,7 @@ nonisolated struct AppSearchHit: Identifiable, Equatable, Sendable {
     }
 }
 
-nonisolated struct AppSearchGroup: Identifiable, Equatable, Sendable {
+nonisolated struct AppSearchGroup: Identifiable, Equatable {
     let kind: AppSearchKind
     let hits: [AppSearchHit]
 
@@ -92,7 +92,9 @@ final class AppSearchService: ObservableObject {
     private var token: ZeppelinCancellationToken?
     private var tokenID: UUID?
     private var chatAvailabilitySubscription: AnyCancellable?
+    private var replacementSubscription: AnyCancellable?
     private var vocabularySubscription: AnyCancellable?
+    private var seasonalThemeSubscription: AnyCancellable?
     private var vocabularyTerms: [ParakeetVocabularyStore.VocabularyConfig.Term] = []
     private var hasVocabularySnapshot = false
     private var vocabularyGeneration: UInt64 = 0
@@ -113,6 +115,9 @@ final class AppSearchService: ObservableObject {
         self.retryPreparation = retryPreparation
         self.performSearch = performSearch
         self.readVocabulary = readVocabulary
+        self.replacementSubscription = notificationCenter.publisher(for: .dictionaryReplacementsDidChange)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.refresh() }
         self.vocabularySubscription = notificationCenter.publisher(for: .parakeetVocabularyDidChange)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
@@ -122,6 +127,8 @@ final class AppSearchService: ObservableObject {
                 self.hasVocabularySnapshot = false
                 self.refresh()
             }
+        self.seasonalThemeSubscription = SeasonalTheme.shared.$current.dropFirst()
+            .sink { [weak self] _ in self?.refresh() }
         self.chatAvailabilitySubscription = ChatHistoryStore.shared.$sessions
             .map { Set($0.filter { !$0.isArchived }.map(\.id)) }
             .removeDuplicates()

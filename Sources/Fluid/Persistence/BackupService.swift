@@ -19,6 +19,13 @@ struct SettingsBackupPayload: Codable, Equatable {
     let selectedSpeechModel: SettingsStore.SpeechModel
     let selectedWhisperLanguageCode: String?
     let selectedCohereLanguage: SettingsStore.CohereLanguage
+    var selectedCohereV2Language: SettingsStore.CohereV2Language? = nil
+    /// A missing list means automatic only when marked. Older backups omitted both fields.
+    var cohereV2FastModeAutomatic: Bool? = nil
+    // swiftlint:disable:next discouraged_optional_collection
+    var cohereV2FastModeModelIDs: [String]? = nil
+    var selectedIndicLanguage: IndicLanguage? = nil
+    var selectedIndicScript: IndicScript? = nil
     let selectedNemotronLanguage: SettingsStore.NemotronLanguage?
     let selectedAppleSpeechLocaleIdentifier: String?
     /// Stable final-meeting backend ID. Optional so backups from before backend selection decode.
@@ -54,6 +61,7 @@ struct SettingsBackupPayload: Codable, Equatable {
     let showMainWindowAtLoginLaunch: Bool?
     let accentColorOption: SettingsStore.AccentColorOption
     var customAccentColorHex: String? = nil
+    var seasonalThemeEnabled: Bool? = nil
     let transcriptionStartSound: SettingsStore.TranscriptionStartSound
     let transcriptionSoundVolume: Float
     // Independent Volume was removed, but the key is still written (always false) so backups
@@ -65,15 +73,16 @@ struct SettingsBackupPayload: Codable, Equatable {
     let betaReleasesEnabled: Bool
     let enableDebugLogs: Bool
     let shareAnonymousAnalytics: Bool
+    var shareDailyUsage: Bool? = nil
     let pressAndHoldMode: Bool
     let hotkeyMode: HotkeyActivationMode?
     var holdSpaceToMute: Bool? = nil
     let enableStreamingPreview: Bool
-    // Optional so backups created before incremental Parakeet finalization still decode.
+    /// Optional so backups created before incremental Parakeet finalization still decode.
     let experimentalParakeetUnifiedFinalEnabled: Bool?
-    // Optional to preserve compatibility with older backups.
+    /// Optional to preserve compatibility with older backups.
     let returnDictationToStartingField: Bool?
-    // Optional so backups created before History performance details still decode.
+    /// Optional so backups created before History performance details still decode.
     let showHistoryPerformanceMetrics: Bool?
     // Optional so backups created before the silence filter still decode.
     let skipSilentRecordingsEnabled: Bool?
@@ -81,9 +90,9 @@ struct SettingsBackupPayload: Codable, Equatable {
     let copyTranscriptionToClipboard: Bool
     let textInsertionMode: SettingsStore.TextInsertionMode
     let spokenSendEnabled: Bool?
-    let spokenSendImmediatelyEnabled: Bool?
     let spokenSendPhrase: String?
     let spokenSendKey: SettingsStore.SpokenSendKey?
+    let spokenSendWait: SettingsStore.SpokenSendWait?
     let preferredInputDeviceUID: String?
     // Optional so backups created before microphone priority ordering still decode.
     // swiftlint:disable:next discouraged_optional_collection
@@ -151,6 +160,8 @@ struct SettingsBackupPayload: Codable, Equatable {
     // swiftlint:disable:next discouraged_optional_collection
     var dictationPromptConfigurations: [String: SettingsStore.DictationPromptConfiguration]? = nil
     var automaticDictionaryPromptDelay: SettingsStore.AutomaticDictionaryPromptDelay? = nil
+    // swiftlint:disable:next discouraged_optional_collection
+    var autoSendDictationShortcuts: [HotkeyShortcut]? = nil
 }
 
 struct AppBackupDocument: Codable, Equatable {
@@ -164,6 +175,12 @@ struct AppBackupDocument: Codable, Equatable {
     // Optional so backups created before pronunciation matching still decode.
     // swiftlint:disable:next discouraged_optional_collection
     let pronunciationProfiles: [PronunciationDictionaryProfile]?
+    // Absent in older backups; restoring one of those keeps the current file transcripts.
+    // swiftlint:disable:next discouraged_optional_collection
+    var fileTranscriptionHistory: [FileTranscriptionEntry]? = nil
+    // Absent in backups from before cleanup modes; restoring one of those keeps the current modes.
+    // swiftlint:disable:next discouraged_optional_collection
+    var cleanupModes: [CleanupMode]? = nil
 }
 
 enum BackupServiceError: LocalizedError {
@@ -212,7 +229,9 @@ final class BackupService {
             promptProfiles: SettingsStore.shared.dictationPromptProfiles,
             appPromptBindings: SettingsStore.shared.appPromptBindings,
             transcriptionHistory: TranscriptionHistoryStore.shared.makeBackupPayload(),
-            pronunciationProfiles: pronunciationProfiles
+            pronunciationProfiles: pronunciationProfiles,
+            fileTranscriptionHistory: FileTranscriptionHistoryStore.shared.makeBackupPayload(),
+            cleanupModes: SettingsStore.shared.cleanupModes
         )
     }
 
@@ -262,9 +281,13 @@ final class BackupService {
             promptProfiles: document.promptProfiles,
             appPromptBindings: document.appPromptBindings
         )
+        if let cleanupModes = document.cleanupModes { SettingsStore.shared.cleanupModes = cleanupModes }
         // Commit settings, History and synchronous observers together before
         // yielding to another actor, keeping the settings/History snapshot consistent.
         TranscriptionHistoryStore.shared.restore(from: document.transcriptionHistory)
+        if let fileTranscriptionHistory = document.fileTranscriptionHistory {
+            FileTranscriptionHistoryStore.shared.restore(from: fileTranscriptionHistory)
+        }
         // Arm model retirement before admission reopens, including imports whose
         // unchanged idle preference has no further actor hop. UI notification
         // delivery must never decide whether the next capture uses stale state.

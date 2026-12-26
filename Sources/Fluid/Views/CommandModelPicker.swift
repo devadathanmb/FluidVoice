@@ -45,11 +45,11 @@ struct CommandModelPicker: View {
         let rows = self.pickerRows(for: filtered)
         VStack(spacing: 0) {
             self.searchField
-            Divider()
+            FluidHairline()
             if self.options.isEmpty {
                 self.emptyState(
                     title: "No models available",
-                    message: "Verify a chat provider in AI Settings to make its models available here."
+                    message: "Verify a chat provider in Speech & AI to make its models available here."
                 )
             } else if filtered.isEmpty {
                 self.emptyState(
@@ -81,37 +81,21 @@ struct CommandModelPicker: View {
     }
 
     private var searchField: some View {
-        HStack(spacing: self.theme.metrics.spacing.sm) {
-            Image(systemName: "magnifyingglass")
-                .foregroundStyle(self.theme.palette.secondaryText)
-                .accessibilityHidden(true)
-            TextField("Search all models…", text: self.$searchText)
-                .textFieldStyle(.plain)
-                .focused(self.$searchFocused)
-                .accessibilityLabel("Search models from all verified providers")
-                .onSubmit(self.selectHighlighted)
-                .onKeyPress(.upArrow) {
-                    self.moveHighlight(by: -1)
-                    return .handled
-                }
-                .onKeyPress(.downArrow) {
-                    self.moveHighlight(by: 1)
-                    return .handled
-                }
-            if !self.searchText.isEmpty {
-                Button {
-                    self.searchText = ""
-                    self.searchFocused = true
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(self.theme.palette.secondaryText)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Clear model search")
-            }
+        FluidSearchField(
+            text: self.$searchText,
+            placeholder: "Search all models",
+            accessibilityLabel: "Search models from all verified providers",
+            focus: self.$searchFocused
+        )
+        .onSubmit(self.selectHighlighted)
+        .onKeyPress(.upArrow) {
+            self.moveHighlight(by: -1)
+            return .handled
         }
-        .font(self.theme.typography.bodySmall)
-        .searchablePickerSearchFieldChrome()
+        .onKeyPress(.downArrow) {
+            self.moveHighlight(by: 1)
+            return .handled
+        }
         .padding(self.theme.metrics.spacing.sm)
     }
 
@@ -121,7 +105,7 @@ struct CommandModelPicker: View {
         let headingCount = rows.count - modelCount
         let height = min(340, max(96, CGFloat(modelCount) * 44 + CGFloat(headingCount) * 28 + 12))
         return ScrollViewReader { proxy in
-            ScrollView {
+            FluidScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(rows) { row in
                         switch row {
@@ -185,9 +169,16 @@ struct CommandModelPicker: View {
                         }
                     }
                     Spacer(minLength: 0)
+                    if self.option.doesAcceptImages == true {
+                        Image(systemName: "eye")
+                            .font(self.theme.typography.captionSmall)
+                            .foregroundStyle(self.theme.palette.secondaryText)
+                            .help("Can see your screen")
+                            .accessibilityHidden(true)
+                    }
                     Image(systemName: "checkmark")
                         .font(self.theme.typography.captionStrong)
-                        .foregroundStyle(self.theme.palette.accent)
+                        .foregroundStyle(self.theme.look.text)
                         .opacity(self.selected ? 1 : 0)
                         .frame(width: 16)
                         .accessibilityHidden(true)
@@ -197,10 +188,11 @@ struct CommandModelPicker: View {
                 .padding(.vertical, 5)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .fluidSelectableRow(isSelected: self.highlighted)
             .focused(self.$focused)
-            .searchablePickerSelectedRowBackground(isSelected: self.highlighted)
-            .accessibilityLabel("\(self.option.displayName), \(self.option.providerName)")
+            .accessibilityLabel(
+                "\(self.option.displayName), \(self.option.providerName)\(self.option.doesAcceptImages == true ? ", supports images" : "")"
+            )
             .accessibilityAddTraits(self.selected ? .isSelected : [])
             .help("\(self.option.providerName) · \(self.option.modelID)")
             .onHover { hovering in

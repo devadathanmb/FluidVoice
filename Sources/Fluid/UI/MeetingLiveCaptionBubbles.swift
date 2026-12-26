@@ -55,7 +55,7 @@ struct MeetingLiveBubbleScrollList: View {
         let rowIDs = self.rows.map(\.id)
         ScrollViewReader { proxy in
             ZStack(alignment: .bottomTrailing) {
-                ScrollView {
+                FluidScrollView {
                     VStack(alignment: .leading, spacing: self.theme.metrics.spacing.sm) {
                         ForEach(self.rows) { row in
                             MeetingLiveBubbleRow(row: row, hidesPartialFromAccessibility: self.hidesPartialFromAccessibility, documentStyle: self.documentStyle)
@@ -88,12 +88,9 @@ struct MeetingLiveBubbleScrollList: View {
                         self.scrollToBottom(proxy: proxy, animated: true)
                     } label: {
                         Image(systemName: "chevron.down")
-                            .font(.fluidSystem(size: 12, weight: .semibold))
-                            .foregroundStyle(self.theme.palette.primaryText)
-                            .frame(width: 28, height: 28)
-                            .background(self.theme.palette.contentBackground, in: Circle())
                     }
-                    .buttonStyle(.plain)
+                    .fluidAction(size: .icon)
+                    .accessibilityLabel("Scroll to latest")
                     .padding(6)
                 }
             }
@@ -128,7 +125,9 @@ struct MeetingLiveBubbleRow: View, Equatable {
         lhs.row == rhs.row && lhs.hidesPartialFromAccessibility == rhs.hidesPartialFromAccessibility && lhs.documentStyle == rhs.documentStyle
     }
 
-    private var isMicrophone: Bool { self.row.speaker == .you }
+    private var isMicrophone: Bool {
+        self.row.speaker == .you
+    }
 
     private var sourceLabel: String {
         self.isMicrophone ? "Microphone" : "Meeting audio"

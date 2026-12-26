@@ -2,7 +2,7 @@ import Foundation
 
 typealias PrivateAIStreamHandler = @Sendable (String) -> Void
 
-struct PrivateAIModelArtifact: Sendable, Codable, Hashable {
+struct PrivateAIModelArtifact: Codable, Hashable {
     var identifier: String
     var filename: String
     var downloadURL: URL?
@@ -11,7 +11,7 @@ struct PrivateAIModelArtifact: Sendable, Codable, Hashable {
     var version: String?
 }
 
-struct PrivateAIModelDownloadProgress: Sendable, Equatable {
+struct PrivateAIModelDownloadProgress: Equatable {
     var bytesWritten: Int64
     var totalBytesWritten: Int64
     var totalBytesExpected: Int64?
@@ -124,25 +124,28 @@ enum PrivateAIModelDownloadProgressText {
 
 typealias PrivateAIModelDownloadProgressHandler = @Sendable (PrivateAIModelDownloadProgress) async -> Void
 
-enum PrivateAIModelUpdateState: String, Sendable, Codable, Equatable {
+enum PrivateAIModelUpdateState: String, Codable, Equatable {
     case unavailable
     case notInstalled
     case current
     case updateAvailable
 }
 
-struct PrivateAIModelUpdateStatus: Sendable, Codable, Equatable {
+struct PrivateAIModelUpdateStatus: Codable, Equatable {
     var state: PrivateAIModelUpdateState
     var installedVersion: String?
     var availableVersion: String?
 }
 
-struct PrivateAIModelUpdateToken: Sendable, Hashable {
+struct PrivateAIModelUpdateToken: Hashable {
     let id: UUID
 }
 
-struct PrivateAIRegisteredModel: Sendable, Codable, Hashable, Identifiable {
-    var id: String { self.artifact.identifier }
+struct PrivateAIRegisteredModel: Codable, Hashable, Identifiable {
+    var id: String {
+        self.artifact.identifier
+    }
+
     var displayName: String
     var detail: String
     var isEnabled: Bool
@@ -150,20 +153,22 @@ struct PrivateAIRegisteredModel: Sendable, Codable, Hashable, Identifiable {
     var recommendedMemoryGB: Int?
     var artifact: PrivateAIModelArtifact
     var presentation: PrivateAIModelPresentation?
+    /// Language codes the model is trained for, from the model registry; empty when it lists none.
+    var supportedLanguageIDs: [String] = []
 
     var canDownload: Bool {
         self.artifact.downloadURL != nil && self.artifact.sha256?.isEmpty == false
     }
 }
 
-enum PrivateAIModelTask: String, Sendable, Codable, Hashable {
+enum PrivateAIModelTask: String, Codable, Hashable {
     case meetingSummary
     case dictation
     case edit
     case command
 }
 
-enum PrivateAIRuntimeState: String, Sendable, Codable, Hashable {
+enum PrivateAIRuntimeState: String, Codable, Hashable {
     case unavailable
     case missingModel
     case configured
@@ -172,7 +177,7 @@ enum PrivateAIRuntimeState: String, Sendable, Codable, Hashable {
     case failed
 }
 
-struct PrivateAIStatus: Sendable, Codable, Equatable {
+struct PrivateAIStatus: Codable, Equatable {
     var state: PrivateAIRuntimeState
     var message: String?
 }
@@ -206,9 +211,11 @@ protocol PrivateAIProviderFeatureProviding: Sendable {
     func recommendedModelID(for task: PrivateAIModelTask, on hardware: PrivateAIMacHardware) -> String?
 }
 
-// Optional catalog advice keeps older providers compatible.
+/// Optional catalog advice keeps older providers compatible.
 extension PrivateAIProviderFeatureProviding {
-    func recommendedModelID(for _: PrivateAIModelTask, on _: PrivateAIMacHardware) -> String? { nil }
+    func recommendedModelID(for _: PrivateAIModelTask, on _: PrivateAIMacHardware) -> String? {
+        nil
+    }
 
     func selectedModelDefaultsKey(for _: PrivateAIModelTask) -> String {
         self.selectedModelDefaultsKey
@@ -262,6 +269,12 @@ protocol PrivateAIIntegrationProviding: Sendable {
     /// True when the model was trained to read the text before the cursor
     /// and on screen, so dictation only captures them for that model.
     func readsDictationContext(model: String) -> Bool
+    /// Formatting controls can work without reading the cursor or screen.
+    func offersCleanupStyles(model: String) -> Bool
+    /// Whether the model's installed copy writes a dictation up as an email (greeting, paragraphs, sign-off).
+    func writesEmail(model: String) -> Bool
+    /// Whether the model's current release brings email writing, installed or not.
+    func offersEmail(model: String) -> Bool
     func status(for runtime: PrivateAIIntegrationService.RuntimeConfiguration) async -> PrivateAIStatus
     func loadedModelState() async -> PrivateAIIntegrationService.LoadedModelState?
     func residencySnapshot() async throws -> MeetingResidentModel?
@@ -269,6 +282,12 @@ protocol PrivateAIIntegrationProviding: Sendable {
     func loadModel(_ model: PrivateAIRegisteredModel) async throws -> PrivateAIStatus
     func verifyModel(_ model: PrivateAIRegisteredModel) async throws -> PrivateAIStatus
     func prewarmDictation() async
+    /// Wakes an already-loaded local model's GPU state asynchronously when dictation stops.
+    func prepareDictationForStop() async
+    /// Pins an already-loaded local model's Metal residency set without running GPU compute.
+    func holdDictationResidency() async
+    /// Feeds growing ASR partials so long dictations prefill incrementally while speaking.
+    func prewarmDictationPartial(_ partialText: String) async
     func unloadCachedRuntime(reason: String) async
     func shutdownForTermination() async
     /// Loads the Edit Mode model ahead of its first request.
@@ -318,7 +337,21 @@ extension PrivateAIIntegrationProviding {
 
     func restoreResidency(_: MeetingResidentModel) async throws {}
 
-    func readsDictationContext(model _: String) -> Bool { false }
+    func offersCleanupStyles(model: String) -> Bool {
+        self.readsDictationContext(model: model)
+    }
+
+    func readsDictationContext(model _: String) -> Bool {
+        false
+    }
+
+    func writesEmail(model _: String) -> Bool {
+        false
+    }
+
+    func offersEmail(model _: String) -> Bool {
+        false
+    }
 
     func verifyModel(_ model: PrivateAIRegisteredModel) async throws -> PrivateAIStatus {
         try await self.loadModel(model)
@@ -329,7 +362,9 @@ extension PrivateAIIntegrationProviding {
         return [URL(fileURLWithPath: path)]
     }
 
-    func inactiveInstalledModelURLs(keeping _: PrivateAIRegisteredModel) -> [URL] { [] }
+    func inactiveInstalledModelURLs(keeping _: PrivateAIRegisteredModel) -> [URL] {
+        []
+    }
 
     func prepareModel(_ model: PrivateAIRegisteredModel) async throws -> URL {
         try await self.prepareModel(model, progressHandler: nil)
@@ -353,6 +388,12 @@ extension PrivateAIIntegrationProviding {
     /// (the local FluidIntelligence bridge) override this to load and prime the
     /// dictation runtime ahead of the first request.
     func prewarmDictation() async {}
+
+    func prepareDictationForStop() async {}
+
+    func holdDictationResidency() async {}
+
+    func prewarmDictationPartial(_: String) async {}
 
     func shutdownForTermination() async {
         await self.unloadCachedRuntime(reason: "termination")
@@ -445,6 +486,8 @@ enum PrivateFeatures {
 }
 
 enum PrivateAIModelRegistry {
+    nonisolated static let featuredCleanupID = "fluid-1.2-splash"
+
     nonisolated static var defaultModelID: String {
         PrivateAIProviderFeature.shared.defaultModelID
     }
@@ -511,16 +554,36 @@ private struct UnavailablePrivateAIProviderFeature: PrivateAIProviderFeatureProv
     let boostDefaultsKey = "PrivateAIProviderBoostEnabled"
     let modelDirectoryName = "PrivateAIProvider"
 
-    func modelIDs() -> [String] { [] }
-    func model(id _: String) -> PrivateAIRegisteredModel? { nil }
-    func canonicalModelID(for _: String) -> String? { nil }
-    func isKnownModelID(_: String) -> Bool { false }
+    func modelIDs() -> [String] {
+        []
+    }
+
+    func model(id _: String) -> PrivateAIRegisteredModel? {
+        nil
+    }
+
+    func canonicalModelID(for _: String) -> String? {
+        nil
+    }
+
+    func isKnownModelID(_: String) -> Bool {
+        false
+    }
 }
 
 private struct UnavailablePrivateAIIntegrationProvider: PrivateAIIntegrationProviding {
-    var configuredModelID: String { PrivateAIModelRegistry.defaultModelID }
-    var selectedModel: PrivateAIRegisteredModel { PrivateAIModelRegistry.defaultModel }
-    var configuredLocalModelPath: String? { nil }
+    var configuredModelID: String {
+        PrivateAIModelRegistry.defaultModelID
+    }
+
+    var selectedModel: PrivateAIRegisteredModel {
+        PrivateAIModelRegistry.defaultModel
+    }
+
+    var configuredLocalModelPath: String? {
+        nil
+    }
+
     var modelDirectoryURL: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)
             .first?
@@ -533,14 +596,21 @@ private struct UnavailablePrivateAIIntegrationProvider: PrivateAIIntegrationProv
             .appendingPathComponent("Models", isDirectory: true)
     }
 
-    var isLocalRuntimeConfigured: Bool { false }
+    var isLocalRuntimeConfigured: Bool {
+        false
+    }
 
     func expectedLocalModelURL(for model: PrivateAIRegisteredModel) -> URL {
         PrivateAIModelRegistry.localModelURL(for: model, directoryURL: self.modelDirectoryURL)
     }
 
-    func localModelPath(for _: PrivateAIRegisteredModel) -> String? { nil }
-    func isModelInstalled(_: PrivateAIRegisteredModel) -> Bool { false }
+    func localModelPath(for _: PrivateAIRegisteredModel) -> String? {
+        nil
+    }
+
+    func isModelInstalled(_: PrivateAIRegisteredModel) -> Bool {
+        false
+    }
 
     func prepareModel(
         _: PrivateAIRegisteredModel,
@@ -549,7 +619,9 @@ private struct UnavailablePrivateAIIntegrationProvider: PrivateAIIntegrationProv
         throw PrivateAIUnavailableError()
     }
 
-    func shouldHandleDictation(model _: String) -> Bool { false }
+    func shouldHandleDictation(model _: String) -> Bool {
+        false
+    }
 
     func status(for _: PrivateAIIntegrationService.RuntimeConfiguration) async -> PrivateAIStatus {
         PrivateAIStatus(
@@ -558,7 +630,9 @@ private struct UnavailablePrivateAIIntegrationProvider: PrivateAIIntegrationProv
         )
     }
 
-    func loadedModelState() async -> PrivateAIIntegrationService.LoadedModelState? { nil }
+    func loadedModelState() async -> PrivateAIIntegrationService.LoadedModelState? {
+        nil
+    }
 
     func loadModel(_: PrivateAIRegisteredModel) async throws -> PrivateAIStatus {
         throw PrivateAIUnavailableError()
@@ -582,7 +656,7 @@ private struct UnavailablePrivateAIIntegrationProvider: PrivateAIIntegrationProv
 
 /// Value-only residency evidence. A late completion from a retired runtime cannot mark its
 /// replacement loaded, and a configured client is never mistaken for a loaded model.
-nonisolated struct PrivateAIConfirmedResidency: Sendable {
+nonisolated struct PrivateAIConfirmedResidency {
     private(set) var generation = UUID()
     private(set) var isResident = false
 
@@ -602,7 +676,7 @@ nonisolated struct PrivateAIConfirmedResidency: Sendable {
 }
 
 /// Optional metadata returned by current private providers; older hosts need not display it.
-struct PrivateAIReleaseHighlight: Sendable, Equatable {
+struct PrivateAIReleaseHighlight: Equatable {
     var id: String
     var eyebrow: String
     var title: String
@@ -612,7 +686,7 @@ struct PrivateAIReleaseHighlight: Sendable, Equatable {
     var subtitle: String
 }
 
-struct PrivateAIBoostOption: Sendable, Equatable {
+struct PrivateAIBoostOption: Equatable {
     var title: String
     var detail: String
     var help: String

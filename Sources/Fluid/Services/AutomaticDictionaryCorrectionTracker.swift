@@ -20,7 +20,7 @@ enum AutomaticDictionarySuggestionOutcome {
 
 @MainActor
 final class AutomaticDictionarySuggestionPolicy {
-    // Explicitly nonisolated: on macOS 15.4+ the synthesized main-actor deinit can abort until the OS runtime has the fix (swiftlang/swift#88036).
+    /// Explicitly nonisolated: on macOS 15.4+ the synthesized main-actor deinit can abort until the OS runtime has the fix (swiftlang/swift#88036).
     nonisolated deinit {}
 
     static let shared = AutomaticDictionarySuggestionPolicy()
@@ -83,7 +83,7 @@ final class AutomaticDictionarySuggestionPolicy {
             .filter { now.timeIntervalSince($0) <= self.configuration.occurrenceWindow }
             .count
         guard !record.isAccepted,
-              record.dismissedUntil.map({ $0 <= now }) ?? true,
+              record.dismissedUntil.map({ $0.timeIntervalSinceReferenceDate <= now.timeIntervalSinceReferenceDate }) ?? true,
               occurrenceCount >= (requiredOccurrences ?? self.configuration.requiredOccurrences),
               self.sessionIgnoreCount < self.configuration.maximumSessionIgnores
         else {

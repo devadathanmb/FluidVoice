@@ -64,19 +64,27 @@ enum ModelSortOption: String, CaseIterable, Identifiable {
     case accuracy = "Accuracy"
     case speed = "Speed"
 
-    var id: String { self.rawValue }
+    var id: String {
+        self.rawValue
+    }
 }
 
 enum SpeechProviderFilter: String, CaseIterable, Identifiable {
     case all = "All"
+    case bodhan = "Bodhan AI"
     case nvidia = "NVIDIA"
     case apple = "Apple"
     case cohere = "Cohere"
     case openai = "OpenAI"
     case qwen = "Qwen"
 
-    var id: String { self.rawValue }
-    var displayName: String { self == .nvidia ? "FluidVoice / NVIDIA" : self.rawValue }
+    var id: String {
+        self.rawValue
+    }
+
+    var displayName: String {
+        self == .nvidia ? "FluidVoice / NVIDIA" : self.rawValue
+    }
 }
 
 enum AISettingsLayout {
@@ -88,67 +96,8 @@ enum AISettingsLayout {
     static let compactActionMinWidth: CGFloat = 96
     static let wideActionMinWidth: CGFloat = 140
     static let primaryActionMinWidth: CGFloat = 150
-    static let promptActionMinWidth: CGFloat = 90
-    static let promptModeMinHeight: CGFloat = 260
-    static let promptModeHintHeight: CGFloat = 18
-    static let promptInlinePickerWidth: CGFloat = 145
-    static let promptInlineModelWidth: CGFloat = 180
-    static let promptScopeLabelWidth: CGFloat = 110
-    static let promptEditorLabelColumnWidth: CGFloat = 140
     static let promptEditorControlColumnWidth: CGFloat = 340
-    static let builtInStyleMinWidth: CGFloat = 300
     static let stylesSectionSpacing: CGFloat = 28
     static let editModeControlWidth: CGFloat = 260
     static let rowLeadingIndent: CGFloat = labelWidth + 12
-}
-
-struct AISettingsView: View {
-    let appServices: AppServices
-    let menuBarManager: MenuBarManager
-    let theme: AppTheme
-
-    @StateObject private var voiceViewModel: VoiceEngineSettingsViewModel
-    @StateObject private var enhancementViewModel: AIEnhancementSettingsViewModel
-    @StateObject private var privateAIController: PrivateAISettingsController
-    @State private var selectedEnhancementSection: AIEnhancementConfigurationSection = .providers
-
-    init(appServices: AppServices, menuBarManager: MenuBarManager, theme: AppTheme) {
-        self.appServices = appServices
-        self.menuBarManager = menuBarManager
-        self.theme = theme
-        _voiceViewModel = StateObject(wrappedValue: VoiceEngineSettingsViewModel(
-            settings: SettingsStore.shared,
-            appServices: appServices
-        ))
-        let enhancementModel = AIEnhancementSettingsViewModel(
-            settings: SettingsStore.shared,
-            menuBarManager: menuBarManager,
-            promptTest: DictationPromptTestCoordinator.shared
-        )
-        _enhancementViewModel = StateObject(wrappedValue: enhancementModel)
-        _privateAIController = StateObject(wrappedValue: PrivateAISettingsController(viewModel: enhancementModel))
-    }
-
-    var body: some View {
-        ScrollView(.vertical, showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 14) {
-                VoiceEngineSettingsView(
-                    viewModel: self.voiceViewModel,
-                    settings: self.voiceViewModel.settings,
-                    theme: self.theme
-                )
-                AIEnhancementSettingsView(
-                    viewModel: self.enhancementViewModel,
-                    privateAIController: self.privateAIController,
-                    settings: self.enhancementViewModel.settings,
-                    promptTest: self.enhancementViewModel.promptTest,
-                    theme: self.theme,
-                    selectedConfigurationSection: self.$selectedEnhancementSection,
-                    activeShortcutRecordingTarget: .constant(nil),
-                    shortcutRecordingMessage: .constant(nil)
-                )
-            }
-            .padding(14)
-        }
-    }
 }

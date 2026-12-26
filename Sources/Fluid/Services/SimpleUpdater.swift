@@ -1,9 +1,9 @@
 import AppKit
 import Combine
 import Foundation
-import PromiseKit
 
 enum SimpleUpdateError: Error, LocalizedError {
+    case alreadyUpToDate
     case invalidURL
     case invalidResponse
     case jsonDecoding
@@ -22,6 +22,7 @@ enum SimpleUpdateError: Error, LocalizedError {
 
     var errorDescription: String? {
         switch self {
+        case .alreadyUpToDate: return "You're already running the latest available version of FluidVoice."
         case .invalidURL: return "Invalid URL."
         case .invalidResponse: return "Invalid HTTP response from GitHub."
         case .jsonDecoding: return "The data couldn’t be read because it isn’t in the correct format."
@@ -117,7 +118,7 @@ private struct SemanticVersion: Comparable {
 
 @MainActor
 final class SimpleUpdater: ObservableObject {
-    // Explicitly nonisolated: on macOS 15.4+ the synthesized main-actor deinit can abort until the OS runtime has the fix (swiftlang/swift#88036).
+    /// Explicitly nonisolated: on macOS 15.4+ the synthesized main-actor deinit can abort until the OS runtime has the fix (swiftlang/swift#88036).
     nonisolated deinit {}
 
     struct ReleaseBuildOption {
@@ -333,8 +334,8 @@ final class SimpleUpdater: ObservableObject {
         }
     }
 
-    // Allowed Apple Developer Team IDs for code-sign validation
-    // Restrict update transitions to FluidVoice's approved signing teams.
+    /// Allowed Apple Developer Team IDs for code-sign validation
+    /// Restrict update transitions to FluidVoice's approved signing teams.
     private nonisolated static let allowedTeamIDs: Set<String> = [
         "V4J43B279J",
         "537RRRT57V",
@@ -364,7 +365,7 @@ final class SimpleUpdater: ObservableObject {
         return trimmed
     }
 
-    // Fetch latest release notes from GitHub
+    /// Fetch latest release notes from GitHub
     func fetchLatestReleaseNotes(
         owner: String,
         repo: String,
@@ -385,7 +386,7 @@ final class SimpleUpdater: ObservableObject {
         return (version, notes)
     }
 
-    // Silent check that returns update info without showing alerts or installing
+    /// Silent check that returns update info without showing alerts or installing
     func checkForUpdate(
         owner: String,
         repo: String,
@@ -534,7 +535,7 @@ final class SimpleUpdater: ObservableObject {
     private func shouldShowUpdateOffer(version: String) -> Bool {
         if let snoozed = self.updateDefaults.string(forKey: SettingsStore.UpdateKeys.snoozedUpdateVersion), snoozed != version { return true }
         guard let until = self.updateDefaults.object(forKey: SettingsStore.UpdateKeys.updatePromptSnoozedUntil) as? Date else { return true }
-        return Date() >= until
+        return Date().timeIntervalSinceReferenceDate >= until.timeIntervalSinceReferenceDate
     }
 
     private func presentUpdateOffer(version: String, automatic: Bool) {
@@ -573,12 +574,15 @@ final class SimpleUpdater: ObservableObject {
                 }
             } catch SimpleUpdateError.updateAlreadyInProgress {
                 return
-            } catch {
-                let cancelled = (error as? PMKError)?.isCancelled == true
+            } catch SimpleUpdateError.alreadyUpToDate {
                 self.showUpdateCheckResult(
-                    title: cancelled ? "No Updates" : "Update Failed",
-                    message: cancelled ? "You're already running the latest available version of FluidVoice."
-                        : "Unable to install the update. Please try again later.\n\nError: \(error.localizedDescription)"
+                    title: "No Updates",
+                    message: "You're already running the latest available version of FluidVoice."
+                )
+            } catch {
+                self.showUpdateCheckResult(
+                    title: "Update Failed",
+                    message: "Unable to install the update. Please try again later.\n\nError: \(error.localizedDescription)"
                 )
             }
         }
@@ -642,7 +646,7 @@ final class SimpleUpdater: ObservableObject {
         if !(latestVersion > current) {
             self.availableUpdateVersion = nil
             self.availableChannelRevision = nil
-            throw PMKError.cancelled // mimic AppUpdater semantics for up-to-date
+            throw SimpleUpdateError.alreadyUpToDate
         }
 
         if expectedVersion != nil, self.channelRevision != approvedChannelRevision {
@@ -1076,7 +1080,7 @@ final class SimpleUpdater: ObservableObject {
         }
     }
 
-    nonisolated struct PreparedInstallation: Sendable {
+    nonisolated struct PreparedInstallation {
         let replacement: UpdateAppReplacement
         let backupURL: URL
     }

@@ -326,7 +326,7 @@ private final nonisolated class HotkeyState: @unchecked Sendable {
 }
 
 @MainActor
-final class GlobalHotkeyManager: NSObject {
+final class GlobalHotkeyManager: NSObject, ObservableObject {
     private static var nextCarbonSignature: OSType = carbonHotKeySignature
 
     private static func allocateCarbonSignature() -> OSType {
@@ -335,6 +335,49 @@ final class GlobalHotkeyManager: NSObject {
     }
 
     nonisolated let carbonEventSignature: OSType
+
+    enum ListenerStatus { case starting, ready, unavailable }
+
+    @Published private(set) var listenerStatus: ListenerStatus = .starting
+    private var shortcutEditor: (id: UUID, handle: (NSEvent) -> NSEvent?)?
+    private var isEditingShortcut: Bool {
+        self.shortcutEditor != nil || (self.isShortcutCaptureActiveProvider?() ?? false)
+    }
+
+    func setShortcutEditor(for id: UUID, handler: ((NSEvent) -> NSEvent?)?) {
+        if let handler {
+            self.shortcutEditor = (id, handler)
+        } else if self.shortcutEditor?.id == id {
+            self.shortcutEditor = nil
+        }
+    }
+
+    var spokenSendPartials: AnyCancellable?
+    private(set) var windowOwner: UUID?
+    private var pendingWindowActions: (id: UUID, install: () -> Void)?
+
+    func windowDidDisappear(_ id: UUID) {
+        self.setShortcutEditor(for: id, handler: nil)
+        if self.pendingWindowActions?.id == id { self.pendingWindowActions = nil }
+    }
+
+    /// A press and its release must use the same window's recording callbacks.
+    func preferWindowActions(for id: UUID, _ install: @escaping () -> Void) {
+        self.pendingWindowActions = (id, install)
+        self.installWindowActionsIfIdle()
+    }
+
+    private func installWindowActionsIfIdle() {
+        guard let pending = self.pendingWindowActions,
+              !self.asrService.isRunningOrStarting, !self.isProcessingStop,
+              self.activePrimaryShortcutPress == nil, self.activeModifierOnlyType == nil,
+              self.pendingRecordingActions.isEmpty, self.activeRecordingActionShortcuts.isEmpty
+        else { return }
+        self.pendingWindowActions = nil
+        self.windowOwner = pending.id
+        pending.install()
+    }
+
     enum CancelHandlingResult {
         case unhandled
         case dismissedOverlay
@@ -354,11 +397,7 @@ final class GlobalHotkeyManager: NSObject {
     private nonisolated(unsafe) var carbonReleaseRecoveryTask: Task<Void, Never>?
     private var asrRunningCancellable: AnyCancellable?
     private var isPostProcessingCancellationActive = false
-    private(set) var availability: GlobalHotkeyAvailability = .initializing {
-        didSet { self.availabilityDidChange?(self.availability) }
-    }
-
-    private var availabilityDidChange: ((GlobalHotkeyAvailability) -> Void)?
+    @Published private(set) var availability: GlobalHotkeyAvailability = .initializing
     /// Keyboard tap events are serviced here, not on the main run loop, so main-thread
     /// work after a paste never holds the synthetic Cmd+V (or any keystroke) in our tap.
     private nonisolated(unsafe) var keyboardTapRunLoop: CFRunLoop?
@@ -372,6 +411,12 @@ final class GlobalHotkeyManager: NSObject {
     private var recordingActionRevisions: [HotkeyHoldModeType: UInt64] = [:]
     private var pendingRecordingActionCounts: [HotkeyHoldModeType: Int] = [:]
     private var activeRecordingActionShortcuts: [HotkeyHoldModeType: HotkeyShortcut] = [:]
+
+    /// Valid only while the queued callback runs; callers snapshot it before awaiting capture.
+    func shortcutForCurrentRecordingAction(_ type: HotkeyHoldModeType) -> HotkeyShortcut? {
+        self.activeRecordingActionShortcuts[type]
+    }
+
     private var pendingRecordingActions: [HotkeyHoldModeType: Task<Void, Never>] = [:]
     private var primaryShortcuts: [HotkeyShortcut]
     private var promptModeShortcut: HotkeyShortcut
@@ -609,12 +654,9 @@ final class GlobalHotkeyManager: NSObject {
     /// Busy flag to prevent race conditions during stop processing
     private var isProcessingStop = false
 
-    private var isInitialized = false
     private var initializationTask: Task<Void, Never>?
-    private var retryTask: Task<Void, Never>?
     private var healthCheckTask: Task<Void, Never>?
-    private var maxRetryAttempts = 5
-    private var retryDelay: TimeInterval = 0.5
+    private var keyDownsObservedSince: TimeInterval = .infinity
     private var healthCheckInterval: TimeInterval = 30.0
     private var activeShortcutLogScheduled = false
 
@@ -699,33 +741,12 @@ final class GlobalHotkeyManager: NSObject {
         }
     }
 
-    private func initializeWithDelay() {
-        DebugLogger.shared.debug("Starting delayed initialization...", source: "GlobalHotkeyManager")
-
-        self.initializationTask = Task { [weak self] in
-            do {
-                try await Task.sleep(nanoseconds: 1_500_000_000) // 1.5 second delay
-            } catch {
-                return
-            }
-
-            await MainActor.run { [weak self] in
-                self?.setupGlobalHotkeyWithRetry()
-            }
-        }
-    }
-
     func setStopAndProcessCallback(_ callback: @escaping (TimeInterval?) async -> Void) {
         self.stopAndProcessCallback = callback
     }
 
     func setCommandModeCallback(_ callback: @escaping () async -> Void) {
         self.commandModeCallback = callback
-    }
-
-    func setAvailabilityDidChange(_ callback: @escaping (GlobalHotkeyAvailability) -> Void) {
-        self.availabilityDidChange = callback
-        callback(self.availability)
     }
 
     func updatePrimaryShortcuts(_ newShortcuts: [HotkeyShortcut]) {
@@ -854,38 +875,6 @@ final class GlobalHotkeyManager: NSObject {
         self.pasteLastTranscriptionCallback = callback
     }
 
-    func refreshRegistrations() {
-        self.refreshCarbonRegistrationsIfNeeded()
-    }
-
-    private func setupGlobalHotkeyWithRetry(attempt: Int = 1) {
-        DebugLogger.shared.debug("Setup attempt \(attempt)/\(self.maxRetryAttempts)", source: "GlobalHotkeyManager")
-        if self.setupGlobalHotkey() {
-            self.retryTask?.cancel()
-            self.retryTask = nil
-            self.isInitialized = true
-            DebugLogger.shared.info("Successfully initialized on attempt \(attempt)", source: "GlobalHotkeyManager")
-            self.startHealthCheckTimer()
-            return
-        }
-
-        guard attempt < self.maxRetryAttempts else {
-            self.isInitialized = false
-            DebugLogger.shared.error("Failed to initialize after \(self.maxRetryAttempts) attempts", source: "GlobalHotkeyManager")
-            return
-        }
-
-        DebugLogger.shared.warning("Attempt \(attempt) failed, retrying in \(self.retryDelay) seconds...", source: "GlobalHotkeyManager")
-        self.retryTask?.cancel()
-        self.retryTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64((self?.retryDelay ?? 0.5) * 1_000_000_000))
-            guard !Task.isCancelled else { return }
-            await MainActor.run { [weak self] in
-                self?.setupGlobalHotkeyWithRetry(attempt: attempt + 1)
-            }
-        }
-    }
-
     @discardableResult
     private func setupGlobalHotkey() -> Bool {
         self.finishInterruptedMouseShortcutPress(reason: "hotkey tap reinitialized")
@@ -949,6 +938,11 @@ final class GlobalHotkeyManager: NSObject {
             return false
         }
 
+        self.keyDownsObservedSince = ProcessInfo.processInfo.systemUptime
+        TypingService.keyDownsObservedSince = { [weak self] in
+            guard let self, self.isEventTapEnabled() else { return nil }
+            return self.keyDownsObservedSince
+        }
         DebugLogger.shared.info("Event tap successfully created and enabled", source: "GlobalHotkeyManager")
         self.availability = .eventTapActive
         self.logActiveShortcuts(reason: "event tap ready")
@@ -1257,7 +1251,7 @@ final class GlobalHotkeyManager: NSObject {
             return Unmanaged.passUnretained(event)
         }
 
-        if self.isShortcutCaptureActiveProvider?() ?? false {
+        if self.isEditingShortcut {
             return Unmanaged.passUnretained(event)
         }
 
@@ -1266,6 +1260,7 @@ final class GlobalHotkeyManager: NSObject {
     }
 
     func handleMouseShortcutEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+        self.installWindowActionsIfIdle()
         let previousInput = self.currentInputTiming
         self.currentInputTiming = HotkeyInputTiming(
             receivedAt: ProcessInfo.processInfo.systemUptime,
@@ -1283,7 +1278,7 @@ final class GlobalHotkeyManager: NSObject {
             return Unmanaged.passUnretained(event)
         }
 
-        if self.isShortcutCaptureActiveProvider?() ?? false {
+        if self.isEditingShortcut {
             return Unmanaged.passUnretained(event)
         }
 
@@ -2235,26 +2230,19 @@ final class GlobalHotkeyManager: NSObject {
     }
 
     func validateEventTapHealth() -> Bool {
-        let enabled = self.isEventTapEnabled() || !self.carbonHotKeys.isEmpty || self.transientCarbonCancelHotKey != nil
-        if enabled && !self.isInitialized {
-            self.isInitialized = true
+        // Once Accessibility is granted only the event tap counts, so Carbon registrations
+        // left from the fallback must not hide the need to switch over.
+        if self.isAccessibilityTrustedProvider() {
+            return self.isEventTapEnabled()
         }
-        return enabled
+        return !self.carbonHotKeys.isEmpty || self.transientCarbonCancelHotKey != nil
     }
 
     func reinitialize() {
-        DebugLogger.shared.info("Manual reinitialization requested", source: "GlobalHotkeyManager")
-
-        self.initializationTask?.cancel()
-        self.retryTask?.cancel()
-        self.retryTask = nil
+        guard self.initializationTask == nil, !self.isEventTapEnabled() else { return }
         self.healthCheckTask?.cancel()
         self.resetModifierOnlyShortcutTracking(reason: .reinitialize)
-        self.cleanupEventTap()
-        self.cleanupCarbonHotKeys()
-        self.isInitialized = false
-        self.availability = .initializing
-        self.initializeWithDelay()
+        self.initializeWithDelay(initialDelay: .zero)
     }
 
     private func startHealthCheckTimer() {
@@ -2275,13 +2263,7 @@ final class GlobalHotkeyManager: NSObject {
                     if !self.validateEventTapHealth() {
                         DebugLogger.shared.warning("Health check failed, attempting to recover", source: "GlobalHotkeyManager")
 
-                        if self.setupGlobalHotkey() {
-                            self.isInitialized = true
-                            DebugLogger.shared.info("Health check recovery successful", source: "GlobalHotkeyManager")
-                        } else {
-                            DebugLogger.shared.error("Health check recovery failed", source: "GlobalHotkeyManager")
-                            self.isInitialized = false
-                        }
+                        self.reinitialize()
                     } else {
                         self.recoverMouseTapsIfNeeded()
                     }
@@ -2293,7 +2275,6 @@ final class GlobalHotkeyManager: NSObject {
     deinit {
         DebugLogger.shared.info("manager_destroyed instance=\(hotkeyInstanceID)", source: "HotkeyTrace")
         initializationTask?.cancel()
-        retryTask?.cancel()
         healthCheckTask?.cancel()
         muteReleaseRecoveryTask?.cancel()
         NotificationCenter.default.removeObserver(self)
@@ -2442,14 +2423,16 @@ extension GlobalHotkeyManager {
     }
 
     private func refreshCarbonRegistrationsIfNeeded() {
-        guard !self.isAccessibilityTrustedProvider(), self.carbonEventHandler != nil || self.isInitialized else { return }
+        // A setup attempt still in flight reads the current shortcuts itself.
+        guard !self.isAccessibilityTrustedProvider(), self.initializationTask == nil,
+              self.carbonEventHandler != nil || self.listenerStatus != .starting
+        else { return }
         self.availability = .initializing
         self.resetModifierOnlyShortcutTracking(reason: .reinitialize)
         self.cleanupCarbonHotKeys()
-        self.isInitialized = self.setupCarbonHotKeys()
-        if self.isInitialized {
-            self.retryTask?.cancel()
-            self.retryTask = nil
+        self.listenerStatus = self.setupCarbonHotKeys() ? .ready : .unavailable
+        if self.listenerStatus == .ready, self.healthCheckTask == nil {
+            self.startHealthCheckTimer()
         }
     }
 
@@ -2489,7 +2472,7 @@ extension GlobalHotkeyManager {
             DebugLogger.shared.info("carbon_rejected instance=\(self.hotkeyInstanceID) reason=screen_locked", source: "HotkeyTrace")
             return
         }
-        guard !(self.isShortcutCaptureActiveProvider?() ?? false) else {
+        guard !self.isEditingShortcut else {
             DebugLogger.shared.info("carbon_rejected instance=\(self.hotkeyInstanceID) reason=shortcut_capture", source: "HotkeyTrace")
             self.carbonPressTracker.reset()
             return
@@ -2571,7 +2554,7 @@ extension GlobalHotkeyManager {
         // The local monitor already scopes events to this process. Activation can
         // lag behind window closure/reopening, especially with a hidden Dock icon.
         guard !self.isAccessibilityTrustedProvider(),
-              !(self.isShortcutCaptureActiveProvider?() ?? false) else { return false }
+              !self.isEditingShortcut else { return false }
 
         let registration = self.carbonActions.first { id, value in
             guard value.action.isPrimary, value.shortcut.keyCode == keyCode else { return false }
@@ -2680,6 +2663,16 @@ extension GlobalHotkeyManager {
 
 extension GlobalHotkeyManager {
     func handleKeyEvent(type: CGEventType, event: CGEvent, proxy: CGEventTapProxy? = nil, checksPasteLast: Bool = true) -> Unmanaged<CGEvent>? {
+        let result = self.routeKeyEvent(type: type, event: event, proxy: proxy, checksPasteLast: checksPasteLast)
+        // Every key press that was not consumed is about to reach the app.
+        if type == .keyDown, result != nil, !Self.isSynthesizedTypingEvent(event) {
+            TypingService.lastKeyDownPassedToAppAt = ProcessInfo.processInfo.systemUptime
+        }
+        return result
+    }
+
+    private func routeKeyEvent(type: CGEventType, event: CGEvent, proxy: CGEventTapProxy?, checksPasteLast: Bool) -> Unmanaged<CGEvent>? {
+        self.installWindowActionsIfIdle()
         let previousInput = self.currentInputTiming
         self.currentInputTiming = HotkeyInputTiming(
             receivedAt: ProcessInfo.processInfo.systemUptime,
@@ -2701,9 +2694,9 @@ extension GlobalHotkeyManager {
             return nil
         }
 
-        if self.isShortcutCaptureActiveProvider?() ?? false {
+        if self.isEditingShortcut {
             self.resetModifierOnlyShortcutTracking()
-            if Self.captureKeyboardEvent(type: type, event: event, isAppActive: NSApp.isActive, handler: self.shortcutCaptureHandler) {
+            if Self.captureKeyboardEvent(type: type, event: event, isAppActive: NSApp.isActive, handler: self.shortcutEditor?.handle ?? self.shortcutCaptureHandler) {
                 return nil
             }
             return Unmanaged.passUnretained(event)
@@ -3318,10 +3311,12 @@ extension GlobalHotkeyManager {
         if let tap = self.eventTap {
             CGEvent.tapEnable(tap: tap, enable: true)
         }
+        // Key presses made while the tap was disabled were not seen.
+        self.keyDownsObservedSince = ProcessInfo.processInfo.systemUptime
 
         if !self.isEventTapEnabled() {
             DebugLogger.shared.warning("Event tap re-enable failed — recreating tap", source: "GlobalHotkeyManager")
-            self.setupGlobalHotkeyWithRetry()
+            self.reinitialize()
         }
 
         return Unmanaged.passUnretained(event)
@@ -3370,7 +3365,7 @@ extension GlobalHotkeyManager {
             SettingsStore.shared.holdSpaceToMute && self.asrService.isRunningOrStarting &&
             !self.asrService.isDictionaryTrainingCaptureActive &&
             (self.isDictateRecordingProvider?() ?? false) &&
-            !(self.isShortcutCaptureActiveProvider?() ?? false)
+            !self.isEditingShortcut
     }
 
     private func handleHoldToMute(type: CGEventType, event: CGEvent, proxy: CGEventTapProxy?) -> Bool {
@@ -3396,7 +3391,7 @@ extension GlobalHotkeyManager {
             let canBegin = SettingsStore.shared.holdSpaceToMute && self.asrService.isRunningOrStarting &&
                 !self.asrService.isDictionaryTrainingCaptureActive &&
                 (self.isDictateRecordingProvider?() ?? false) &&
-                !(self.isShortcutCaptureActiveProvider?() ?? false) &&
+                !self.isEditingShortcut &&
                 modifiers.isDisjoint(with: HotkeyShortcut.relevantModifierMask) &&
                 !self.hasConfiguredShortcut(keyCode: 49, modifiers: [])
             consumed = self.holdToMuteKeyState.keyDown(isRepeat: isRepeat, canBegin: canBegin)
@@ -3476,5 +3471,70 @@ extension GlobalHotkeyManager {
             self.meetingRecordingCallback?()
         }
         return true
+    }
+}
+
+extension GlobalHotkeyManager {
+    private func initializeWithDelay(initialDelay: Duration = .milliseconds(1500)) {
+        guard self.initializationTask == nil else { return }
+        self.listenerStatus = .starting
+        self.initializationTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: initialDelay)
+                let ready = try await Self.retryListener { self?.setupGlobalHotkey() ?? false }
+                guard let self else { return }
+                self.initializationTask = nil
+                self.listenerStatus = ready ? .ready : .unavailable
+                if ready {
+                    self.startHealthCheckTimer()
+                } else {
+                    DebugLogger.shared.error("Keyboard shortcuts unavailable after five attempts", source: "GlobalHotkeyManager")
+                }
+            } catch {
+                // Cancellation belongs to teardown, never to a replacement attempt.
+            }
+        }
+    }
+
+    static func retryListener(
+        delay: Duration = .milliseconds(500),
+        attempt: () -> Bool
+    ) async throws -> Bool {
+        for index in 0..<5 {
+            if index > 0 { try await Task.sleep(for: delay) }
+            try Task.checkCancellation()
+            if attempt() { return true }
+        }
+        return false
+    }
+
+    func bindWindowActions(
+        startRecordingCallback: (() async -> Void)? = nil,
+        dictationModeCallback: (() async -> Void)? = nil,
+        stopAndProcessCallback: ((TimeInterval?) async -> Void)? = nil,
+        promptModeCallback: (() async -> Void)? = nil,
+        promptSelectionCallback: ((SettingsStore.DictationPromptSelection) async -> Void)? = nil,
+        commandModeCallback: (() async -> Void)? = nil,
+        rewriteModeCallback: (() async -> Void)? = nil,
+        isDictateRecordingProvider: (() -> Bool)? = nil,
+        isPromptModeRecordingProvider: (() -> Bool)? = nil,
+        isCommandRecordingProvider: (() -> Bool)? = nil,
+        isRewriteRecordingProvider: (() -> Bool)? = nil,
+        isShortcutCaptureActiveProvider: (() -> Bool)? = nil,
+        shortcutCaptureHandler: ((NSEvent) -> NSEvent?)? = nil
+    ) {
+        self.startRecordingCallback = startRecordingCallback
+        self.dictationModeCallback = dictationModeCallback
+        self.stopAndProcessCallback = stopAndProcessCallback
+        self.promptModeCallback = promptModeCallback
+        self.promptSelectionCallback = promptSelectionCallback
+        self.commandModeCallback = commandModeCallback
+        self.rewriteModeCallback = rewriteModeCallback
+        self.isDictateRecordingProvider = isDictateRecordingProvider
+        self.isPromptModeRecordingProvider = isPromptModeRecordingProvider
+        self.isCommandRecordingProvider = isCommandRecordingProvider
+        self.isRewriteRecordingProvider = isRewriteRecordingProvider
+        self.isShortcutCaptureActiveProvider = isShortcutCaptureActiveProvider
+        self.shortcutCaptureHandler = shortcutCaptureHandler
     }
 }

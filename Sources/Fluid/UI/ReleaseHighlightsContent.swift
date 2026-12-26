@@ -1,9 +1,13 @@
 import Foundation
 
+enum CohereFastModeCopy {
+    static let speedup = "5×"
+}
+
 /// Edit this definition for each release. The renderer and acknowledgement logic stay unchanged.
 struct ReleaseHighlightsContent {
-    enum Destination { case meetings, dashboard, aiProviders, voiceEngine }
-    enum Preview { case meeting, dashboard, ripple, splash, speech }
+    enum Destination { case meetings, dashboard, aiProviders, voiceEngine, cleanupModel, cleanupStyles }
+    enum Preview { case speechModels, indic, cleanupStyles, meeting }
 
     struct Feature: Identifiable {
         let id: String
@@ -15,50 +19,62 @@ struct ReleaseHighlightsContent {
         let destination: Destination
     }
 
+    struct Note: Identifiable {
+        let title: String
+        let detail: String
+        var id: String {
+            self.title
+        }
+    }
+
     let release: String
     let title: String
     let subtitle: String
-    let officialSiteNotice: String
     let features: [Feature]
+    let notes: [Note]
 
-    static func current(hasPrivateAI: Bool) -> Self {
-        let ripple = Feature(
-            id: "ripple",
-            preview: .ripple,
-            eyebrow: "FASTER CLEANUP",
-            title: "Fluid 1.1 Ripple",
-            detail: "Fast, multilingual cleanup on your Mac. Research preview: review your text before sending.",
-            action: "Explore Ripple",
-            destination: .aiProviders
+    static func current(hasPrivateAI: Bool, supportsIndic: Bool = CPUArchitecture.isAppleSilicon) -> Self {
+        let cleanup = Feature(
+            id: "cleanup",
+            preview: .cleanupStyles,
+            eyebrow: hasPrivateAI ? "EXPERIMENTAL" : "DICTATION",
+            title: hasPrivateAI ? "On-device cleanup" : "Cleanup styles",
+            detail: hasPrivateAI
+                ? "Clean up dictation in 16 languages. You keep your current model until you switch."
+                : "Choose how much to tidy up your dictation in each app.",
+            action: hasPrivateAI ? "Choose cleanup model" : "Explore cleanup styles",
+            destination: hasPrivateAI ? .cleanupModel : .cleanupStyles
         )
-        let splash = Feature(
-            id: "splash",
-            preview: .splash,
-            eyebrow: "HIGHER-QUALITY CLEANUP",
-            title: "Fluid 1.1 Splash",
-            detail: "Our most capable multilingual cleanup model. Research preview: review your text before sending.",
-            action: "Explore Splash",
-            destination: .aiProviders
-        )
-        let speechPro = Feature(
-            id: "speech-pro",
-            preview: .speech,
-            eyebrow: "NEW SPEECH MODEL",
-            title: "Fluid Speech Pro",
-            detail: "Our most accurate dictation model. Runs on Apple Silicon, with support for 25 languages.",
-            action: "Explore Speech Pro",
+        let speech = Feature(
+            id: "speech-models",
+            preview: supportsIndic ? .indic : .speechModels,
+            eyebrow: "SPEECH & AI",
+            title: supportsIndic ? "Live Indic dictation" : "Compare speech models",
+            detail: supportsIndic
+                ? "See words as you speak in 26 Indian languages. Choose Native, Mixed or Roman."
+                : "Compare speed, accuracy and supported languages before you download.",
+            action: "See speech models",
             destination: .voiceEngine
         )
+        let fluidMeet = Feature(
+            id: "fluidmeet",
+            preview: .meeting,
+            eyebrow: "FLUIDMEET",
+            title: "Pause and resume",
+            detail: "Pause recording for a break, then resume without starting a new meeting.",
+            action: "Open FluidMeet",
+            destination: .meetings
+        )
         return Self(
-            release: "1.6.13",
-            title: hasPrivateAI ? "Better dictation. Smarter cleanup." : "Meet Fluid Speech Pro",
+            release: "1.6.16",
+            title: hasPrivateAI ? "Meet Splash 1.2" : "Find your speech model",
             subtitle: hasPrivateAI
-                ? "Explore our latest on-device models for dictation and cleanup."
-                : "On-device dictation in 25 languages, built for Apple Silicon.",
-            officialSiteNotice: "**Help people find the real FluidVoice.** A site impersonating FluidVoice is appearing above us in search results, making it harder for people to find us. "
-                + "Our official websites are [fluidvoice.com](https://fluidvoice.com) and [altic.dev/fluid](https://altic.dev/fluid). "
-                + "If FluidVoice has helped you, please visit [fluidvoice.com](https://fluidvoice.com) and explore. Bookmark and share it to help others find the real app. Thank you for supporting us.",
-            features: hasPrivateAI ? [speechPro, ripple, splash] : [speechPro]
+                ? "Choose your cleanup model in Speech & AI."
+                : "Browse speech models and choose how your dictation is formatted.",
+            features: [cleanup, speech, fluidMeet],
+            notes: [
+                Note(title: "Your year out loud", detail: "See your 2026 highlights in Stats through January 14 if eligible."),
+            ]
         )
     }
 }

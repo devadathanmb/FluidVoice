@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 @testable import FluidVoice_Debug
 import Foundation
 import SwiftUI
@@ -123,6 +124,44 @@ final class CustomDictionaryManualEntryTests: XCTestCase {
         XCTAssertEqual(result.rejected, ["and"])
         let invalid = await VoiceTrainingAliasFilter.filter(["", String(repeating: "x", count: 161)], manuallyConfirmed: ["", String(repeating: "x", count: 161)])
         XCTAssertTrue(invalid.accepted.isEmpty)
+    }
+
+    func testDictionaryListFillsThePageWhenResizing() throws {
+        let unexpected = { XCTFail("Resizing the dictionary triggered an action") }
+        let page = DictionaryHomeList(
+            entries: [.init(triggers: ["long alternative spelling", "another alternate spelling", "alternative"], replacement: "Example correction", caseSensitive: true)],
+            notice: nil,
+            actions: .init(
+                addWord: unexpected,
+                edit: { _ in unexpected() },
+                delete: { _ in unexpected() },
+                importDictionary: unexpected,
+                exportDictionary: unexpected,
+                openCustomWords: unexpected
+            ),
+            isCustomWordsPresented: .constant(false),
+            customWords: { EmptyView() }
+        )
+        let host = NSHostingView(rootView: page)
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 480, height: 460),
+            styleMask: [.titled, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = host
+        func scrollView(in view: NSView) -> NSScrollView? {
+            if let scroll = view as? NSScrollView { return scroll }
+            return view.subviews.lazy.compactMap { scrollView(in: $0) }.first
+        }
+        for width: CGFloat in [480, 879, 880, 881, 1156, 1512, 480] {
+            window.setContentSize(NSSize(width: width, height: 460))
+            host.layoutSubtreeIfNeeded()
+            let list = try XCTUnwrap(scrollView(in: host))
+            let bounds = list.convert(list.bounds, to: host)
+            XCTAssertEqual(bounds.width, width, accuracy: 1)
+            XCTAssertEqual(bounds.midX, width / 2, accuracy: 1)
+        }
     }
 
     func testTrainingPauseAndVisibleSpellingsRenderWithoutInvokingActions() async throws {
@@ -431,6 +470,55 @@ final class CustomDictionaryManualEntryTests: XCTestCase {
         XCTAssertEqual(final.text, baseline.result.text)
     }
 
+    func testSavedPronunciationIsPreparedBeforeFirstDictationWithoutPreview() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = PronunciationDictionaryStore(fileURL: directory.appendingPathComponent("profiles.json"))
+        let entry = SettingsStore.CustomDictionaryEntry(triggers: [], replacement: "TestWord")
+        let provider = FluidAudioProvider(
+            modelOverride: .parakeetTDTv2,
+            configureWordBoosting: false,
+            enhancementOptions: .init(experimentalUnifiedFinalEnabled: false, pronunciationMatchingEnabled: true, customDictionaryEntries: [entry]),
+            pronunciationStore: store
+        )
+        provider.prepareSavedPronunciations()
+        XCTAssertNil(provider.pronunciationReferencePreparationTask, "Saving must not load a model")
+        try await provider.prepare()
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("Resources/dictation_fixture.wav")
+        let samples = try AudioConverter().resampleAudioFile(path: fixture.path)
+        let training = try await provider.transcribeDictionaryTraining(samples, capturePronunciation: true)
+        let capture = try XCTUnwrap(training.pronunciationEnrollment)
+        func saveAndPrepare() async throws {
+            try await store.upsert(
+                dictionaryEntryID: entry.id,
+                label: entry.replacement,
+                modelKey: capture.modelKey,
+                enrollments: Array(repeating: capture, count: 3),
+                automaticMatchingEnabled: true
+            )
+            provider.prepareSavedPronunciations()
+            provider.prepareSavedPronunciations()
+            let preparation = try XCTUnwrap(provider.pronunciationReferencePreparationTask)
+            await preparation.value
+            XCTAssertTrue(provider.isReady)
+            XCTAssertTrue(provider.pronunciationReferencesReady, "Voice references must be ready without a preview or final transcription")
+        }
+
+        XCTAssertFalse(provider.pronunciationReferencesReady)
+        try await saveAndPrepare()
+        let original = await store.allProfiles()
+        let previous = try XCTUnwrap(original.first)
+        XCTAssertTrue(provider.hasCachedReferences(for: previous))
+        try await store.delete(dictionaryEntryID: entry.id)
+        try await saveAndPrepare()
+        XCTAssertFalse(provider.hasCachedReferences(for: previous), "Re-recording must free both old caches before dictation starts")
+        provider.resetStreamingPreviewCache()
+        let first = try await provider.transcribeFinal(samples)
+        XCTAssertTrue(first.text.localizedCaseInsensitiveContains(entry.replacement), "The first short dictation must use the voice-only word")
+        XCTAssertTrue(provider.pronunciationReferencesReady)
+    }
+
     func testTrainingTranscribesSpellingsAcrossPronunciationToggle() async throws {
         let provider = FluidAudioProvider(modelOverride: .parakeetTDTv2, configureWordBoosting: false)
         try await provider.prepare()
@@ -577,6 +665,22 @@ final class CustomDictionaryManualEntryTests: XCTestCase {
         XCTAssertEqual(Set(entries.first?.triggers ?? []), Set(["hello", "right now", "fluid voice"]))
     }
 
+    func testOptionsHoldTheCountdownAndLeadBackToTheChoice() {
+        let session = AutomaticDictionaryTrainingSession(
+            candidate: .init(heardText: "super base", correctedText: "Supabase"),
+            asr: AppServices.shared.asr
+        )
+        var interactions = 0
+        session.onInteraction = { interactions += 1 }
+
+        session.showOptions()
+        XCTAssertEqual(session.screen, .options)
+        XCTAssertEqual(interactions, 1)
+
+        session.returnToChoice()
+        XCTAssertEqual(session.screen, .choice)
+    }
+
     func testRepeatedCorrectionKeepsTheReviewOpenWithoutReportingSuccess() {
         let entry = SettingsStore.CustomDictionaryEntry(triggers: ["super base"], replacement: "Supabase")
         let unrelated = SettingsStore.CustomDictionaryEntry(triggers: ["other"], replacement: "Other")
@@ -664,7 +768,7 @@ final class CustomDictionaryManualEntryTests: XCTestCase {
         let finished = expectation(description: "Archive succeeded")
         let session = try AutomaticDictionaryTrainingSession(
             candidate: self.correctionArchiveCandidate(),
-                asr: AppServices.shared.asr,
+            asr: AppServices.shared.asr,
             archiveExample: { _ in }
         )
         session.onSuccess = { finished.fulfill() }
@@ -690,7 +794,7 @@ final class CustomDictionaryManualEntryTests: XCTestCase {
         noPrompt.isInverted = true
         let session = try AutomaticDictionaryTrainingSession(
             candidate: self.correctionArchiveCandidate(),
-                asr: AppServices.shared.asr,
+            asr: AppServices.shared.asr,
             archiveExample: { _ in archived.fulfill() }
         )
         session.onSuccess = { noPrompt.fulfill() }
@@ -822,6 +926,252 @@ final class CustomDictionaryManualEntryTests: XCTestCase {
             XCTAssertEqual(SettingsStore.shared.customDictionaryEntries.count, 1)
             XCTAssertEqual(SettingsStore.shared.customDictionaryEntries.first?.triggers, ["new line"])
             XCTAssertEqual(SettingsStore.shared.customDictionaryEntries.first?.replacement, "\n")
+        }
+    }
+
+    func testCaseSensitiveTimesPreserveOrdinaryAmAndWholeWordBoundaries() {
+        let entries: [SettingsStore.CustomDictionaryEntry] = [
+            .init(triggers: ["AM", "a.m."], replacement: "am", caseSensitive: true),
+            .init(triggers: ["PM", "p.m."], replacement: "pm", caseSensitive: true),
+        ]
+        self.withRestoredDictionary(entries) {
+            XCTAssertEqual(
+                ASRService.applyCustomDictionary("I am ready at 9 AM or 10 a.m., then 2 PM or 3 p.m."),
+                "I am ready at 9 am or 10 am, then 2 pm or 3 pm"
+            )
+            XCTAssertEqual(
+                ASRService.applyCustomDictionary("I am AMPLE; Am and Pm stay unchanged."),
+                "I am AMPLE; Am and Pm stay unchanged."
+            )
+            XCTAssertEqual(SettingsStore.shared.customDictionaryEntries, entries)
+        }
+    }
+
+    func testLegacyRulesRemainCaseInsensitiveAndKeepLiteralReplacementCase() throws {
+        let id = UUID()
+        let legacy = Data("{\"id\":\"\(id)\",\"triggers\":[\"FLUID VOICE\"],\"replacement\":\"FluidVoice\"}".utf8)
+        let entry = try JSONDecoder().decode(SettingsStore.CustomDictionaryEntry.self, from: legacy)
+        XCTAssertFalse(entry.caseSensitive)
+        XCTAssertEqual(entry.triggers, ["FLUID VOICE"])
+        self.withRestoredDictionary([entry]) {
+            XCTAssertEqual(ASRService.applyCustomDictionary("fluid voice, Fluid Voice, FLUID VOICE"), "FluidVoice, FluidVoice, FluidVoice")
+        }
+        let decoded = try JSONDecoder().decode(SettingsStore.CustomDictionaryEntry.self, from: JSONEncoder().encode(entry))
+        XCTAssertEqual(decoded, entry)
+    }
+
+    func testCaseSensitiveEntriesRoundTripAndVariantsDoNotCollapse() throws {
+        let entry = SettingsStore.CustomDictionaryEntry(triggers: [" AM ", "am"], replacement: "a.m.", caseSensitive: true)
+        XCTAssertEqual(entry.triggers, ["AM", "am"])
+        XCTAssertEqual(try JSONDecoder().decode(SettingsStore.CustomDictionaryEntry.self, from: JSONEncoder().encode(entry)), entry)
+        XCTAssertEqual(CustomDictionaryManualEntry.normalizedDraftTriggers("AM, am, AM", caseSensitive: true), ["AM", "am"])
+        XCTAssertEqual(CustomDictionaryManualEntry.normalizedDraftTriggers("AM, am, AM"), ["AM"])
+        let exact = DictionaryTriggerIndex(entries: [.init(triggers: ["AM"], replacement: "am", caseSensitive: true)])
+        XCTAssertEqual(exact.duplicates(["am"], caseSensitive: true), [])
+        XCTAssertEqual(exact.duplicates(["AM"], caseSensitive: true), ["AM"])
+        XCTAssertEqual(exact.duplicates(["am"], caseSensitive: false), ["am"])
+        let broad = DictionaryTriggerIndex(entries: [.init(triggers: ["am"], replacement: "a.m.")])
+        XCTAssertEqual(broad.duplicates(["AM"], caseSensitive: true), ["AM"])
+    }
+
+    func testFinalCaseRulesSurviveCleanupWithoutReplayingOrdinaryRules() {
+        let entries: [SettingsStore.CustomDictionaryEntry] = [
+            .init(triggers: ["AM", "a.m."], replacement: "am", caseSensitive: true),
+            .init(triggers: ["PM", "p.m."], replacement: "pm", caseSensitive: true),
+            .init(triggers: ["alias"], replacement: "Name"),
+            .init(triggers: ["title"], replacement: "Title With Extra Words", caseSensitive: true),
+        ]
+        self.withRestoredDictionary(entries) {
+            let cleaned = "I am free at 9 a.m. or 2 PM, alias and title."
+            let final = ASRService.applyCaseSensitiveDictionary(cleaned)
+            XCTAssertEqual(final, "I am free at 9 am or 2 pm, alias and title.")
+            XCTAssertEqual(ASRService.applyCaseSensitiveDictionary(final), final)
+            let frozen = ASRService.caseSensitiveDictionaryRules()
+            var updated = entries
+            updated[0].caseSensitive = false
+            SettingsStore.shared.customDictionaryEntries = updated
+            ASRService.invalidateDictionaryCache()
+            XCTAssertEqual(ASRService.applyCaseSensitiveDictionary("9 AM and 2 PM"), "9 AM and 2 pm")
+            XCTAssertEqual(ASRService.applyCaseSensitiveDictionary("9 AM and 2 PM", rules: frozen), "9 am and 2 pm")
+        }
+    }
+
+    func testCaseVariantsRemainSeparateThroughTransferAndMerge() throws {
+        let document = DictionaryTransferDocument(replacements: [
+            .init(from: ["US"], to: "United States", caseSensitive: true),
+            .init(from: ["us"], to: "ourselves", caseSensitive: true),
+        ], customWords: [])
+        let decoded = try DictionaryTransferService.shared.decode(DictionaryTransferService.shared.encode(document))
+        XCTAssertEqual(decoded, document)
+        let untouched = SettingsStore.CustomDictionaryEntry(triggers: ["other"], replacement: "Other")
+        let state = try DictionaryTransferService.importState(document: decoded, mode: .merge, currentReplacements: [untouched], currentCustomWords: [])
+        XCTAssertEqual(state.replacements.count, 3)
+        XCTAssertEqual(state.replacements.first, untouched)
+        self.withRestoredDictionary(state.replacements) {
+            XCTAssertEqual(ASRService.applyCustomDictionary("US, us, Us"), "United States, ourselves, Us")
+        }
+    }
+
+    func testReplacingAndDeletingSpellingsKeepsDictationReady() async throws {
+        try await self.withRestoredDictionaryAsync {
+            let settings = SettingsStore.shared
+            let originalModel = settings.selectedSpeechModel
+            defer { settings.selectedSpeechModel = originalModel }
+            settings.selectedSpeechModel = .parakeetTDTv2
+            settings.customDictionaryEntries = []
+            let asr = ASRService()
+            asr.isAsrReady = true
+            let trigger = "fvtestspelling"
+            XCTAssertEqual(ASRService.applyCustomDictionary(trigger), trigger)
+            var changes: [Notification.Name] = []
+            let center = NotificationCenter.default
+            let subscription = center.publisher(for: .dictionaryReplacementsDidChange)
+                .merge(with: center.publisher(for: .parakeetVocabularyDidChange))
+                .sink { changes.append($0.name) }
+            defer { subscription.cancel() }
+
+            settings.customDictionaryEntries = [.init(triggers: [trigger], replacement: "First")]
+            XCTAssertEqual(ASRService.applyCustomDictionary(trigger), "First")
+            let controller = DictionaryAPIController()
+            let payload = try JSONSerialization.data(withJSONObject: ["mode": "replace", "entries": [["triggers": [trigger], "replacement": "Second"]]])
+            let response = await controller.handle(.init(method: "POST", path: "/v1/dictionary/replacements", query: [:], headers: [:], body: payload))
+            XCTAssertEqual(response.status, 200)
+            XCTAssertEqual(ASRService.applyCustomDictionary(trigger), "Second")
+            settings.customDictionaryEntries = []
+            XCTAssertEqual(ASRService.applyCustomDictionary(trigger), trigger)
+            let invalid = await controller.handle(.init(method: "POST", path: "/v1/dictionary/replacements", query: [:], headers: [:], body: Data("{".utf8)))
+            XCTAssertEqual(invalid.status, 400)
+            XCTAssertEqual(changes, Array(repeating: .dictionaryReplacementsDidChange, count: 3))
+            try await Task { @MainActor in
+                let lease = try asr.acquireExclusiveActivity(.dictation)
+                asr.releaseExclusiveActivity(lease)
+            }.value
+            XCTAssertTrue(asr.isAsrReady)
+        }
+    }
+
+    func testLocalAPIPreservesCaseAndMatchingModeWithoutReplacingOtherVariants() async throws {
+        try await self.withRestoredDictionaryAsync {
+            SettingsStore.shared.customDictionaryEntries = []
+            let controller = DictionaryAPIController()
+            for (trigger, replacement) in [("AM", "am"), ("am", "AM")] {
+                let payload = try JSONSerialization.data(withJSONObject: ["triggers": [trigger], "replacement": replacement, "caseSensitive": true])
+                let response = await controller.handle(.init(method: "POST", path: "/v1/dictionary/replacements", query: [:], headers: [:], body: payload))
+                XCTAssertEqual(response.status, 200)
+            }
+            let entries = SettingsStore.shared.customDictionaryEntries
+            XCTAssertEqual(entries.count, 2)
+            XCTAssertTrue(entries.allSatisfy(\.caseSensitive))
+            XCTAssertEqual(Set(entries.flatMap(\.triggers)), ["AM", "am"])
+            let response = await controller.handle(.init(method: "GET", path: "/v1/dictionary/replacements", query: [:], headers: [:], body: Data()))
+            let object = try XCTUnwrap(JSONSerialization.jsonObject(with: response.body) as? [String: Any])
+            let items = try XCTUnwrap(object["items"] as? [[String: Any]])
+            XCTAssertTrue(items.allSatisfy { $0["caseSensitive"] as? Bool == true })
+            let imported = try DictionaryTransferService.shared.decode(response.body)
+            XCTAssertTrue(imported.replacements.allSatisfy(\.caseSensitive))
+        }
+    }
+
+    func testMatchedInitialCasePreferenceSurvivesSmartCapsWithoutChangingUnmatchedAm() {
+        let caps = SettingsStore.shared.contextAwareCapitalizationEnabled
+        let spacing = SettingsStore.shared.continuousDictationSpacingEnabled
+        defer {
+            SettingsStore.shared.contextAwareCapitalizationEnabled = caps
+            SettingsStore.shared.continuousDictationSpacingEnabled = spacing
+        }
+        SettingsStore.shared.contextAwareCapitalizationEnabled = true
+        SettingsStore.shared.continuousDictationSpacingEnabled = false
+        self.withRestoredDictionary([.init(triggers: ["AM", "a.m."], replacement: "am", caseSensitive: true)]) {
+            let rules = ASRService.caseSensitiveDictionaryRules()
+            for input in ["AM works", "a.m. works", "9 AM works"] {
+                var initial: DictionaryReplacementRule?
+                let corrected = ASRService.applyCustomDictionary(input, onInitialReplacement: { initial = $0 })
+                XCTAssertNotNil(initial)
+                for preceding in ["", "Already writing"] {
+                    let capitalized = ASRService.applyContinuousDictationFormatting(corrected, precedingText: preceding)
+                    XCTAssertEqual(ASRService.applyCaseSensitiveDictionary(capitalized, rules: rules, initialRule: initial), corrected)
+                }
+                XCTAssertEqual(ASRService.applyCaseSensitiveDictionary("Am works", rules: rules, initialRule: initial), "am works")
+                XCTAssertEqual(ASRService.applyCaseSensitiveDictionary("I am ready", rules: rules, initialRule: initial), "I am ready")
+            }
+            for input in ["Am I ready?", "I am ready", "AMAZING work"] {
+                var initial: DictionaryReplacementRule?
+                let corrected = ASRService.applyCustomDictionary(input, onInitialReplacement: { initial = $0 })
+                XCTAssertNil(initial)
+                let capitalized = ASRService.applyContinuousDictationFormatting(corrected, precedingText: "")
+                XCTAssertEqual(ASRService.applyCaseSensitiveDictionary(capitalized, rules: rules, initialRule: initial), input)
+            }
+        }
+    }
+
+    func testAnExplicitUnchangedInitialSpellingIsProtectedAndSurvivesRuleEdits() {
+        self.withRestoredDictionary([.init(triggers: ["AM"], replacement: "AM", caseSensitive: true)]) {
+            var initial: DictionaryReplacementRule?
+            XCTAssertEqual(ASRService.applyCustomDictionary("AM works", onInitialReplacement: { initial = $0 }), "AM works")
+            XCTAssertNotNil(initial)
+            SettingsStore.shared.customDictionaryEntries = []
+            ASRService.invalidateDictionaryCache()
+            XCTAssertEqual(ASRService.applyCaseSensitiveDictionary("aM works", rules: [], initialRule: initial), "AM works")
+            XCTAssertEqual(ASRService.applyCaseSensitiveDictionary("An entirely different rewrite", rules: [], initialRule: initial), "An entirely different rewrite")
+        }
+    }
+
+    func testNewManualDraftsResetAbandonedMatchingChoices() {
+        let abandoned = DictionaryManualDraft(triggers: "AM", replacement: "am", caseSensitive: true)
+        let fresh = DictionaryManualDraft()
+        let seeded = DictionaryManualDraft(triggers: "alias", replacement: "Name")
+        XCTAssertTrue(abandoned.caseSensitive)
+        XCTAssertFalse(fresh.caseSensitive)
+        XCTAssertTrue(fresh.triggers.isEmpty)
+        XCTAssertTrue(fresh.replacement.isEmpty)
+        XCTAssertFalse(seeded.caseSensitive)
+        XCTAssertEqual(seeded.triggers, "alias")
+    }
+
+    func testManualTrainingDuplicateIndexRejectsOwnedSpellingsWithoutDroppingCaseVariants() {
+        var entries: [SettingsStore.CustomDictionaryEntry] = [
+            .init(triggers: ["alias"], replacement: "Existing Name"),
+            .init(triggers: ["US"], replacement: "United States", caseSensitive: true),
+        ]
+        let snapshot = DictionaryTriggerIndex(entries: entries)
+        XCTAssertEqual(snapshot.duplicates(["alias", "ALIAS", "us"], caseSensitive: false), ["alias", "ALIAS", "us"])
+        XCTAssertEqual(snapshot.duplicates(["us"], caseSensitive: true), [])
+        XCTAssertEqual(DictionaryTriggerIndex(entries: entries, excluding: entries[0].id).duplicates(["alias"], caseSensitive: false), [])
+        entries[0].triggers = ["changed"]
+        XCTAssertEqual(snapshot.duplicates(["alias"], caseSensitive: false), ["alias"], "Published validation snapshots must not change underneath a draft")
+    }
+
+    func testUnicodeDuplicateChecksRespectBroadAndExactMatching() {
+        for (saved, variant) in [("ς", "σ"), ("ß", "ss"), ("É", "e\u{301}")] {
+            let exact = DictionaryTriggerIndex(entries: [.init(triggers: [saved], replacement: "Saved", caseSensitive: true)])
+            XCTAssertEqual(exact.duplicates([variant], caseSensitive: false), [variant])
+            XCTAssertEqual(exact.duplicates([variant], caseSensitive: true), [])
+            let broad = DictionaryTriggerIndex(entries: [.init(triggers: [saved], replacement: "Saved")])
+            XCTAssertEqual(broad.duplicates([variant], caseSensitive: true), [variant])
+            XCTAssertTrue(SettingsStore.CustomDictionaryEntry.triggersOverlap(saved, caseSensitive: true, variant, caseSensitive: false))
+            XCTAssertEqual(CustomDictionaryManualEntry.normalizedTriggers([saved, variant]), [saved])
+            XCTAssertEqual(CustomDictionaryManualEntry.normalizedTriggers([saved, variant], caseSensitive: true), [saved, variant])
+        }
+    }
+
+    func testExactCaseOverrideDoesNotDisableBuiltInCorrectionsForOtherCases() {
+        self.withRestoredDictionary([.init(triggers: ["POST HOC"], replacement: "Custom Choice", caseSensitive: true)]) {
+            XCTAssertEqual(ASRService.applyCustomDictionary("POST HOC, post hoc, Post Hoc"), "Custom Choice, PostHog, PostHog")
+        }
+        self.withRestoredDictionary([.init(triggers: ["CUSTOM"], replacement: "FLUID VOICE", caseSensitive: true)]) {
+            XCTAssertEqual(ASRService.applyCustomDictionary("CUSTOM, fluid voice"), "FLUID VOICE, FluidVoice")
+        }
+    }
+
+    func testAutomaticTrainingCannotBroadenAnExactCaseRule() {
+        let exact = SettingsStore.CustomDictionaryEntry(triggers: ["AM"], replacement: "am", caseSensitive: true)
+        let trained = CustomDictionaryTrainingMerge.mergedEntries(current: [exact], replacement: "a.m.", triggers: ["am"])
+        XCTAssertEqual(trained, [exact])
+        for spelling in ["am", "AM"] {
+            let pronunciation = CustomDictionaryTrainingMerge.mergedEntries(
+                current: [exact], replacement: spelling, triggers: [], savePronunciation: true
+            )
+            XCTAssertEqual(pronunciation, [exact], "A pronunciation anchor must not broaden an exact rule")
         }
     }
 

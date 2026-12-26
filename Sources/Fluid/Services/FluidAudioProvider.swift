@@ -87,7 +87,11 @@ nonisolated enum CompactSpeechModelRuntimeCheck {
         let samples = try self.samples()
         do {
             try await self.withDeadline {
-                let stagedModels = try await AsrModels.loadLocalOnly(from: directory, version: descriptor.asrModelVersion)
+                let stagedModels = try await LocalParakeetModelLoader.load(
+                    from: directory,
+                    version: descriptor.asrModelVersion,
+                    archiveSHA256: descriptor.archiveSHA256
+                )
                 let manager = AsrManager(config: ASRConfig.default)
                 do {
                     try await manager.initialize(models: stagedModels)
@@ -123,7 +127,7 @@ nonisolated enum MeetingProviderOptionsError: Error, Equatable {
 /// Immutable provider options for meeting post-processing. Pro is the default;
 /// v3 is the installed fallback. Other models are not supported for meetings.
 /// Unsupported model/language combinations and enhancement features are rejected.
-nonisolated struct MeetingProviderOptions: Equatable, Sendable {
+nonisolated struct MeetingProviderOptions: Equatable {
     private static let supportedModels: Set<SettingsStore.SpeechModel> = [
         .parakeetTDT, .fluidParakeetPro,
     ]
@@ -200,8 +204,8 @@ import FluidAudio
 
 /// TranscriptionProvider implementation using FluidAudio (optimized for Apple Silicon)
 /// This wraps the existing FluidAudio-based ASR for use on Apple Silicon Macs.
-final class FluidAudioProvider: TranscriptionProvider {
-    // Explicitly nonisolated: on macOS 15.4+ the synthesized main-actor deinit can abort until the OS runtime has the fix (swiftlang/swift#88036).
+final class FluidAudioProvider: TranscriptionProvider, IncrementalStreamingPreviewProvider {
+    /// Explicitly nonisolated: on macOS 15.4+ the synthesized main-actor deinit can abort until the OS runtime has the fix (swiftlang/swift#88036).
     nonisolated deinit {}
 
     private static let incrementalChunkingThresholdSamples = 240_000
@@ -215,10 +219,18 @@ final class FluidAudioProvider: TranscriptionProvider {
         private(set) var byteCount = 0
         let byteLimit: Int
 
-        init(byteLimit: Int = 32 * 1024 * 1024) { self.byteLimit = byteLimit }
+        init(byteLimit: Int = 32 * 1024 * 1024) {
+            self.byteLimit = byteLimit
+        }
+
         // swiftlint:disable:next discouraged_optional_collection
-        subscript(key: String) -> [DictionaryMatchFrames]? { self.entries[key] }
-        func canFit(_ bytes: Int) -> Bool { bytes >= 0 && bytes <= self.byteLimit - self.byteCount }
+        subscript(key: String) -> [DictionaryMatchFrames]? {
+            self.entries[key]
+        }
+
+        func canFit(_ bytes: Int) -> Bool {
+            bytes >= 0 && bytes <= self.byteLimit - self.byteCount
+        }
 
         @discardableResult mutating func insert(_ frames: [DictionaryMatchFrames], for key: String) -> Bool {
             if self.entries[key] != nil { return true }
@@ -237,7 +249,9 @@ final class FluidAudioProvider: TranscriptionProvider {
             }
         }
 
-        mutating func removeAll() { self.entries.removeAll(); self.byteCount = 0 }
+        mutating func removeAll() {
+            self.entries.removeAll(); self.byteCount = 0
+        }
     }
 
     struct PronunciationTextReplacement {
@@ -269,7 +283,9 @@ final class FluidAudioProvider: TranscriptionProvider {
 
     /// Boosting rescores tokens without moving their timings. Checked up front so a chunk that
     /// cannot be aligned is never transcribed twice.
-    var supportsWordTimings: Bool { !self.isWordBoostingActive }
+    var supportsWordTimings: Bool {
+        !self.isWordBoostingActive
+    }
 
     private var streamingAsrManager: AsrManager?
     private var finalAsrManager: AsrManager?
@@ -295,23 +311,28 @@ final class FluidAudioProvider: TranscriptionProvider {
     private var pronunciationModelKey = ""
     #if DEBUG
     var modelCacheRootForTesting: URL?
-    var pronunciationModelKeyForTesting: String { self.pronunciationModelKey }
+    var pronunciationModelKeyForTesting: String {
+        self.pronunciationModelKey
+    }
     #endif
     private var edgeReferenceCache: [UUID: PronunciationEmbedding] = [:]
     private var incrementalSharedFeatures = false
     private var incrementalSharedEvidence: [Int: [(Range<Int>, DictionaryAcousticEvidence)]] = [:]
     private var temporalModels: AsrModels?
-    /// Prepared word recordings, per speech model. Saving a dictionary word replaces this provider, so the
-    /// cache lives outside it: otherwise every voice word would be re-encoded after each save, and the next
-    /// dictation would wait for all of them instead of only the new word.
+    /// Reuse prepared word recordings when switching models or changing boost terms.
     private static var sharedTemporalReferenceCaches: [String: TemporalReferenceCache] = [:]
     private var temporalReferenceCache: TemporalReferenceCache {
         get { Self.sharedTemporalReferenceCaches[self.pronunciationModelKey] ?? TemporalReferenceCache() }
         set { Self.sharedTemporalReferenceCaches[self.pronunciationModelKey] = newValue }
     }
 
+    private enum WarmupSource {
+        case saved
+        case active([PronunciationDictionaryProfile])
+    }
+
     private var temporalWarmTask: Task<Void, Never>?
-    private var temporalWarmRequest: (profiles: [PronunciationDictionaryProfile], generation: String)?
+    private var temporalWarmRequest: (source: WarmupSource, generation: String)?
     private var pronunciationProfilesToWarm: [PronunciationDictionaryProfile] = []
 
     /// Optional model override - if set, uses this model instead of the global setting.
@@ -376,13 +397,17 @@ final class FluidAudioProvider: TranscriptionProvider {
 
     private var automaticPronunciationMatchingEnabled: Bool {
         self.meetingOptions == nil && self.enhancementOptions == nil
-            && (SettingsStore.shared.automaticDictionaryLearningEnabled
-                || self.automaticPronunciationProfiles.contains { $0.automaticMatchingEnabled == true })
+            && (
+                SettingsStore.shared.automaticDictionaryLearningEnabled
+                    || self.automaticPronunciationProfiles.contains { $0.automaticMatchingEnabled == true }
+            )
     }
 
     private var effectivePronunciationMatchingEnabled: Bool {
-        DictionaryMatcherExperiment.sharedFeaturesEnabled && ((self.explicitPronunciationMatchingEnabled && self.hasEligibleExplicitPronunciationProfiles)
-            || (self.automaticPronunciationMatchingEnabled && !self.automaticPronunciationProfiles.isEmpty))
+        DictionaryMatcherExperiment.sharedFeaturesEnabled && (
+            (self.explicitPronunciationMatchingEnabled && self.hasEligibleExplicitPronunciationProfiles)
+                || (self.automaticPronunciationMatchingEnabled && !self.automaticPronunciationProfiles.isEmpty)
+        )
     }
 
     /// Read the actor-owned store once after capture begins, never on the microphone startup path.
@@ -413,12 +438,17 @@ final class FluidAudioProvider: TranscriptionProvider {
         let activeProfiles = Self.matchingProfiles(stored, entries: self.effectiveCustomDictionaryEntries, includeManual: self.explicitPronunciationMatchingEnabled)
         // The switch allows matching; only eligible saved words should change dictation routing.
         self.hasEligibleExplicitPronunciationProfiles = self.explicitPronunciationMatchingEnabled && !activeProfiles.isEmpty
+        self.updatePronunciationReferences(activeProfiles)
+        if warmReferences { self.scheduleTemporalWarmup(activeProfiles) }
+    }
+
+    /// Free space for retrained words before checking either cache's limit.
+    private func updatePronunciationReferences(_ activeProfiles: [PronunciationDictionaryProfile]) {
         let activeKeys = Set(activeProfiles.map(DictionaryNegativeEvidenceResolver.profileKey))
         self.temporalReferenceCache.retain(keys: activeKeys)
         let inspectionIDs = Set(activeProfiles.flatMap(\.enrollments).compactMap(\.inspectionID))
         self.edgeReferenceCache = self.edgeReferenceCache.filter { inspectionIDs.contains($0.key) }
         self.pronunciationProfilesToWarm = activeProfiles
-        if warmReferences { self.scheduleTemporalWarmup(activeProfiles) }
     }
 
     static func matchingProfiles(
@@ -577,7 +607,11 @@ final class FluidAudioProvider: TranscriptionProvider {
                 }
                 try Task.checkCancellation()
                 progressRelay.report(.loading)
-                models = try await AsrModels.loadLocalOnly(from: modelCacheDirectory, version: asrModelVersion)
+                models = try await LocalParakeetModelLoader.load(
+                    from: modelCacheDirectory,
+                    version: asrModelVersion,
+                    archiveSHA256: installedHash ?? descriptor.archiveSHA256
+                )
             } else {
                 models = try await AsrModels.downloadAndLoad(
                     version: asrModelVersion,
@@ -657,9 +691,9 @@ final class FluidAudioProvider: TranscriptionProvider {
         }
 
         if DictionaryMatcherExperiment.sharedFeaturesEnabled, self.meetingOptions == nil {
-            let stored = await self.pronunciationStore.sharedProfiles(modelKey: self.pronunciationModelKey, hiddenSize: self.temporalModels?.version.encoderHiddenSize)
-            let eligible = Self.matchingProfiles(stored, entries: self.effectiveCustomDictionaryEntries, includeManual: self.explicitPronunciationMatchingEnabled)
-            self.scheduleTemporalWarmup(eligible)
+            let profiles = await self.savedPronunciationProfiles()
+            self.updatePronunciationReferences(profiles)
+            self.scheduleTemporalWarmup(profiles)
         }
         self.streamingAsrManager = streamingManager
         self.finalAsrManager = finalManager
@@ -1229,9 +1263,52 @@ final class FluidAudioProvider: TranscriptionProvider {
     }
 
     static func makeWordTimings(from tokenTimings: [TokenTiming]) -> [ASRWordTiming] {
-        WordAudioChunkExtractor.words(from: tokenTimings).map {
-            ASRWordTiming(text: $0.text, start: $0.startTime, end: $0.endTime)
+        var words: [ASRWordTiming] = []
+        var text = ""
+        var startTime: TimeInterval?
+        var endTime: TimeInterval = 0
+
+        func appendCurrentWord() {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, let startTime else { return }
+            words.append(ASRWordTiming(text: trimmed, start: startTime, end: endTime))
         }
+
+        for timing in tokenTimings {
+            let token = timing.token.replacingOccurrences(of: "\u{2581}", with: " ")
+            guard !token.isEmpty, token != "<blank>", token != "<pad>" else { continue }
+
+            let startsNewWord = token.first?.isWhitespace == true
+            let cleaned = token.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleaned.isEmpty else {
+                if startsNewWord, !text.isEmpty {
+                    appendCurrentWord()
+                    text = ""
+                    startTime = nil
+                    endTime = 0
+                }
+                continue
+            }
+
+            let isStandalonePunctuation = cleaned.allSatisfy { !$0.isLetter && !$0.isNumber }
+            if startsNewWord, !isStandalonePunctuation, !text.isEmpty {
+                appendCurrentWord()
+                text = ""
+                startTime = nil
+                endTime = 0
+            }
+
+            if startTime == nil {
+                startTime = timing.startTime
+                endTime = max(timing.endTime, timing.startTime)
+            } else if !isStandalonePunctuation {
+                endTime = max(endTime, max(timing.endTime, timing.startTime))
+            }
+            text += startsNewWord ? cleaned : token
+        }
+
+        appendCurrentWord()
+        return words
     }
 
     /// Pronunciation matching reads encoder frames against the recording itself, and a full window has no room left.
@@ -1536,7 +1613,15 @@ final class FluidAudioProvider: TranscriptionProvider {
 
     #if DEBUG
     /// Test synchronization observes actual preparation; it never starts inference itself.
-    var pronunciationReferencePreparationTask: Task<Void, Never>? { self.temporalWarmTask }
+    var pronunciationReferencePreparationTask: Task<Void, Never>? {
+        self.temporalWarmTask
+    }
+
+    func hasCachedReferences(for profile: PronunciationDictionaryProfile) -> Bool {
+        self.temporalReferenceCache[DictionaryNegativeEvidenceResolver.profileKey(profile)] != nil
+            || profile.enrollments.compactMap(\.inspectionID).contains { self.edgeReferenceCache[$0] != nil }
+    }
+
     var pronunciationReferencesReady: Bool {
         !self.pronunciationProfilesToWarm.isEmpty
             && self.pronunciationProfilesToWarm.allSatisfy {
@@ -1546,18 +1631,45 @@ final class FluidAudioProvider: TranscriptionProvider {
     }
     #endif
 
-    /// Preparation runs independently; a cache miss never adds model inference to final matching.
+    private func savedPronunciationProfiles() async -> [PronunciationDictionaryProfile] {
+        let stored = await self.pronunciationStore.sharedProfiles(modelKey: self.pronunciationModelKey, hiddenSize: self.temporalModels?.version.encoderHiddenSize)
+        return Self.matchingProfiles(stored, entries: self.effectiveCustomDictionaryEntries, includeManual: self.explicitPronunciationMatchingEnabled)
+    }
+
+    /// A short dictation can finish without ever requesting a streaming preview.
+    func prepareSavedPronunciations() {
+        guard self.isReady, self.meetingOptions == nil else { return }
+        self.enqueueTemporalWarmup(.saved)
+    }
+
     private func scheduleTemporalWarmup(_ profiles: [PronunciationDictionaryProfile]) {
-        guard DictionaryMatcherExperiment.sharedFeaturesEnabled, !profiles.isEmpty,
-              let models = self.temporalModels else { return }
-        self.temporalWarmRequest = (profiles, DictionaryMatcherExperiment.generation)
+        guard !profiles.isEmpty else { return }
+        self.enqueueTemporalWarmup(.active(profiles))
+    }
+
+    /// Coalesce saves in the existing worker. An older recording must not replace a pending store read.
+    private func enqueueTemporalWarmup(_ source: WarmupSource) {
+        guard DictionaryMatcherExperiment.sharedFeaturesEnabled, let models = self.temporalModels else { return }
+        let generation = DictionaryMatcherExperiment.generation
+        if let pending = self.temporalWarmRequest, pending.generation == generation, case .saved = pending.source { return }
+        self.temporalWarmRequest = (source, generation)
         guard self.temporalWarmTask == nil else { return }
         self.temporalWarmTask = Task(priority: .utility) { [weak self] in
             guard let self else { return }
             defer { self.temporalWarmTask = nil }
             while let request = self.temporalWarmRequest, !Task.isCancelled {
                 self.temporalWarmRequest = nil
-                for profile in request.profiles {
+                let profiles: [PronunciationDictionaryProfile]
+                switch request.source {
+                case let .active(active):
+                    profiles = active
+                case .saved:
+                    profiles = await self.savedPronunciationProfiles()
+                    guard !Task.isCancelled, DictionaryMatcherExperiment.sharedFeaturesEnabled,
+                          request.generation == DictionaryMatcherExperiment.generation else { continue }
+                    self.updatePronunciationReferences(profiles)
+                }
+                for profile in profiles {
                     guard !Task.isCancelled, DictionaryMatcherExperiment.sharedFeaturesEnabled,
                           request.generation == DictionaryMatcherExperiment.generation else { break }
                     let key = DictionaryNegativeEvidenceResolver.profileKey(profile)
@@ -1990,16 +2102,24 @@ final class FluidAudioProvider: TranscriptionProvider {
 #else
 /// Check-shim for Intel Macs where FluidAudio is not available
 final class FluidAudioProvider: TranscriptionProvider {
-    // Explicitly nonisolated: on macOS 15.4+ the synthesized main-actor deinit can abort until the OS runtime has the fix (swiftlang/swift#88036).
+    /// Explicitly nonisolated: on macOS 15.4+ the synthesized main-actor deinit can abort until the OS runtime has the fix (swiftlang/swift#88036).
     nonisolated deinit {}
 
     let name = "FluidAudio (Apple Silicon ONLY)"
-    var isAvailable: Bool { false }
-    var isReady: Bool { false }
+    var isAvailable: Bool {
+        false
+    }
+
+    var isReady: Bool {
+        false
+    }
+
     private(set) var isWordBoostingActive: Bool = false
     private(set) var boostedVocabularyTermsCount: Int = 0
 
-    var preservesInstalledCompactWeights: Bool { false }
+    var preservesInstalledCompactWeights: Bool {
+        false
+    }
 
     init(
         modelOverride: SettingsStore.SpeechModel? = nil,

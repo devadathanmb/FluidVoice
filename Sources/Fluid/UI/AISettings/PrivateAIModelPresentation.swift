@@ -5,11 +5,14 @@ enum PrivateAIUpcomingModel: String, CaseIterable, Identifiable {
     case quad = "preview-upcoming-quad"
     case multilingual = "preview-upcoming-multilingual"
 
-    var id: String { self.rawValue }
+    var id: String {
+        self.rawValue
+    }
+
     var title: String {
         switch self {
         case .quad: "Fluid 1 Quad"
-        case .multilingual: "Fluid 1.1 Wave"
+        case .multilingual: "Wave"
         }
     }
 
@@ -22,7 +25,7 @@ enum PrivateAIUpcomingModel: String, CaseIterable, Identifiable {
 }
 
 /// Customer-facing copy only. Registry IDs, downloads, and runtime settings remain authoritative.
-struct PrivateAIModelPresentation: Sendable, Codable, Hashable {
+struct PrivateAIModelPresentation: Codable, Hashable {
     let summary: String
     let useCase: String
     var language: String = "On-device"

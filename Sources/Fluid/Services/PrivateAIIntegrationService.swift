@@ -12,7 +12,7 @@ actor PrivateAIIntegrationService {
         PrivateAIProviderFeature.shared.localModelPathDefaultsKey
     }
 
-    struct RuntimeConfiguration: Sendable, Equatable {
+    struct RuntimeConfiguration: Equatable {
         let selectedProviderID: String
         let providerKey: String
         let baseURL: String
@@ -24,7 +24,7 @@ actor PrivateAIIntegrationService {
         let contextTokenLimit: Int
     }
 
-    struct AppContext: Sendable, Equatable {
+    struct AppContext: Equatable {
         let appName: String
         let bundleID: String
         let windowTitle: String
@@ -41,9 +41,11 @@ actor PrivateAIIntegrationService {
         var windowLines: [EditModeWindowLine]? = nil
         /// Signs what Edit Mode writes.
         var userDisplayName: String? = nil
+        /// The Fluid Intelligence style for this dictation, from the app's cleanup mode; nil is the normal style.
+        var dictationStyle: String? = nil
     }
 
-    struct EnhancementResult: Sendable, Equatable {
+    struct EnhancementResult: Equatable {
         let outputText: String
         let backendKind: String?
         let latencyMilliseconds: Int?
@@ -62,7 +64,7 @@ actor PrivateAIIntegrationService {
         }
     }
 
-    struct LoadedModelState: Sendable, Equatable {
+    struct LoadedModelState: Equatable {
         let modelID: String
         let state: PrivateAIRuntimeState
         let message: String?
@@ -147,19 +149,25 @@ actor PrivateAIIntegrationService {
         // Event-driven presentation refreshes must see removals even when an
         // older, concurrent check populated the short-lived runtime cache.
         if !useCache { return self.provider.isModelInstalled(model) }
+        return self.cachedInstallCheck(model.id) { self.provider.isModelInstalled(model) }
+    }
+
+    /// One answer about the installed files per key, kept for `installedModelCacheLifetime` and cleared with
+    /// `invalidateInstalledModelCache` when a model is installed, updated or removed.
+    private nonisolated static func cachedInstallCheck(_ key: String, check: () -> Bool) -> Bool {
         let now = ProcessInfo.processInfo.systemUptime
         self.installedModelCacheLock.lock()
-        let cached = self.installedModelCache[model.id]
+        let cached = self.installedModelCache[key]
         self.installedModelCacheLock.unlock()
         if let cached, now - cached.checkedAt < self.installedModelCacheLifetime {
             return cached.installed
         }
 
-        let installed = self.provider.isModelInstalled(model)
+        let answer = check()
         self.installedModelCacheLock.lock()
-        self.installedModelCache[model.id] = (installed, now)
+        self.installedModelCache[key] = (answer, now)
         self.installedModelCacheLock.unlock()
-        return installed
+        return answer
     }
 
     nonisolated static let installedModelsDidChangeNotification = Notification.Name("PrivateAIInstalledModelsDidChange")
@@ -296,8 +304,24 @@ actor PrivateAIIntegrationService {
         self.provider.shouldHandleDictation(model: model)
     }
 
+    nonisolated static func offersCleanupStyles(model: String) -> Bool {
+        self.provider.offersCleanupStyles(model: model)
+    }
+
     nonisolated static func readsDictationContext(model: String) -> Bool {
         self.provider.readsDictationContext(model: model)
+    }
+
+    /// Whether the selected on-device model's installed copy writes emails; Email apps follow Everything else
+    /// when it doesn't. The answer reads the model folder, so it shares the installed-model cache.
+    nonisolated static var selectedModelWritesEmail: Bool {
+        let model = self.selectedModel.id
+        return self.cachedInstallCheck("email:\(model)") { self.provider.writesEmail(model: model) }
+    }
+
+    /// Whether the selected model's current release brings email writing; an update installs it.
+    nonisolated static var selectedModelOffersEmail: Bool {
+        self.provider.offersEmail(model: self.selectedModel.id)
     }
 
     func status(for runtime: RuntimeConfiguration) async -> PrivateAIStatus {
@@ -390,7 +414,39 @@ actor PrivateAIIntegrationService {
 
     func prewarmDictation() async {
         guard !Task.isCancelled else { return }
-        _ = try? await Self.modelActivity { await Self.provider.prewarmDictation() }
+        _ = await DictationGPUCoordinator.shared.runSpeculativeIfGPUIdle {
+            _ = try? await Self.modelActivity { await Self.provider.prewarmDictation() }
+        }
+    }
+
+    /// Loads the model for a dictation already waiting on it. `prewarmDictation` is skipped
+    /// while the GPU is busy, which would push a cold load into the generation timeout.
+    func loadModelForFinalDictation() async {
+        guard !Task.isCancelled else { return }
+        await DictationGPUCoordinator.shared.withExclusiveFinalLLM {
+            _ = try? await Self.modelActivity { await Self.provider.prewarmDictation() }
+        }
+    }
+
+    func prepareDictationForStop() async {
+        guard !Task.isCancelled else { return }
+        _ = await DictationGPUCoordinator.shared.runSpeculativeIfGPUIdle {
+            _ = try? await Self.modelActivity { await Self.provider.prepareDictationForStop() }
+        }
+    }
+
+    /// Pins an already-loaded local model's Metal residency set without running GPU compute,
+    /// so it is safe to run concurrently while GPU-backed ASR (e.g. Cohere Metal) finishes.
+    func holdDictationResidency() async {
+        guard !Task.isCancelled else { return }
+        _ = try? await Self.modelActivity { await Self.provider.holdDictationResidency() }
+    }
+
+    func prewarmDictationPartial(_ partialText: String) async {
+        guard !Task.isCancelled else { return }
+        _ = await DictationGPUCoordinator.shared.runSpeculativeIfGPUIdle {
+            _ = try? await Self.modelActivity { await Self.provider.prewarmDictationPartial(partialText) }
+        }
     }
 
     func prewarmEdit() async {
@@ -422,13 +478,15 @@ actor PrivateAIIntegrationService {
         context: AppContext
     ) async throws -> EnhancementResult {
         let budget = try Self.validatedDictationBudget(inputText, contextTokenLimit: runtime.contextTokenLimit)
-        return try await Self.modelActivity {
-            try await self.dictationProvider.enhanceDictation(
-                inputText,
-                runtime: runtime,
-                context: context,
-                maxOutputTokens: budget.maxOutputTokens
-            )
+        return try await DictationGPUCoordinator.shared.withExclusiveFinalLLM {
+            try await Self.modelActivity {
+                try await self.dictationProvider.enhanceDictation(
+                    inputText,
+                    runtime: runtime,
+                    context: context,
+                    maxOutputTokens: budget.maxOutputTokens
+                )
+            }
         }
     }
 
@@ -439,14 +497,64 @@ actor PrivateAIIntegrationService {
         streamHandler: PrivateAIStreamHandler?
     ) async throws -> EnhancementResult {
         let budget = try Self.validatedDictationBudget(inputText, contextTokenLimit: runtime.contextTokenLimit)
-        return try await Self.modelActivity {
-            try await self.dictationProvider.enhanceDictation(
-                inputText,
-                runtime: runtime,
-                context: context,
-                maxOutputTokens: budget.maxOutputTokens,
-                streamHandler: streamHandler
-            )
+        return try await DictationGPUCoordinator.shared.withExclusiveFinalLLM {
+            try await Self.modelActivity {
+                try await self.dictationProvider.enhanceDictation(
+                    inputText,
+                    runtime: runtime,
+                    context: context,
+                    maxOutputTokens: budget.maxOutputTokens,
+                    streamHandler: streamHandler
+                )
+            }
+        }
+    }
+
+    /// Main-actor entry point that acquires `MeetingModelResidencyCoordinator` admission
+    /// synchronously before leaving the main actor, avoiding a main-run-loop round-trip
+    /// behind pending UI updates before local inference can start.
+    @MainActor
+    func enhanceDictationFromMainActor(
+        _ inputText: String,
+        runtime: RuntimeConfiguration,
+        context: AppContext,
+        streamHandler: PrivateAIStreamHandler?
+    ) async throws -> EnhancementResult {
+        let budget = try Self.validatedDictationBudget(inputText, contextTokenLimit: runtime.contextTokenLimit)
+        let token = try MeetingModelResidencyCoordinator.shared.beginOperation(
+            owner: "fluid",
+            modelID: Self.configuredModelID
+        )
+        defer { MeetingModelResidencyCoordinator.shared.endOperation(token) }
+        return try await Self.runTrackedDictation(
+            provider: self.dictationProvider,
+            inputText: inputText,
+            runtime: runtime,
+            context: context,
+            maxOutputTokens: budget.maxOutputTokens,
+            streamHandler: streamHandler
+        )
+    }
+
+    @concurrent
+    private static func runTrackedDictation(
+        provider: any PrivateAIIntegrationProviding,
+        inputText: String,
+        runtime: RuntimeConfiguration,
+        context: AppContext,
+        maxOutputTokens: Int,
+        streamHandler: PrivateAIStreamHandler?
+    ) async throws -> EnhancementResult {
+        try await DictationGPUCoordinator.shared.withExclusiveFinalLLM {
+            try await self.idleUnloader.tracking {
+                try await provider.enhanceDictation(
+                    inputText,
+                    runtime: runtime,
+                    context: context,
+                    maxOutputTokens: maxOutputTokens,
+                    streamHandler: streamHandler
+                )
+            }
         }
     }
 
@@ -492,9 +600,18 @@ private struct PrivateAIModelRemovalError: LocalizedError {
 private struct UnavailableAIIntegrationShim: PrivateAIIntegrationProviding {
     static let shared = UnavailableAIIntegrationShim()
 
-    var configuredModelID: String { PrivateAIModelRegistry.defaultModelID }
-    var selectedModel: PrivateAIRegisteredModel { PrivateAIModelRegistry.defaultModel }
-    var configuredLocalModelPath: String? { nil }
+    var configuredModelID: String {
+        PrivateAIModelRegistry.defaultModelID
+    }
+
+    var selectedModel: PrivateAIRegisteredModel {
+        PrivateAIModelRegistry.defaultModel
+    }
+
+    var configuredLocalModelPath: String? {
+        nil
+    }
+
     var modelDirectoryURL: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)
             .first?
@@ -507,14 +624,21 @@ private struct UnavailableAIIntegrationShim: PrivateAIIntegrationProviding {
             .appendingPathComponent("Models", isDirectory: true)
     }
 
-    var isLocalRuntimeConfigured: Bool { false }
+    var isLocalRuntimeConfigured: Bool {
+        false
+    }
 
     func expectedLocalModelURL(for model: PrivateAIRegisteredModel) -> URL {
         PrivateAIModelRegistry.localModelURL(for: model, directoryURL: self.modelDirectoryURL)
     }
 
-    func localModelPath(for _: PrivateAIRegisteredModel) -> String? { nil }
-    func isModelInstalled(_: PrivateAIRegisteredModel) -> Bool { false }
+    func localModelPath(for _: PrivateAIRegisteredModel) -> String? {
+        nil
+    }
+
+    func isModelInstalled(_: PrivateAIRegisteredModel) -> Bool {
+        false
+    }
 
     func prepareModel(
         _: PrivateAIRegisteredModel,
@@ -523,7 +647,9 @@ private struct UnavailableAIIntegrationShim: PrivateAIIntegrationProviding {
         throw PrivateAIUnavailableError()
     }
 
-    func shouldHandleDictation(model _: String) -> Bool { false }
+    func shouldHandleDictation(model _: String) -> Bool {
+        false
+    }
 
     func status(for _: PrivateAIIntegrationService.RuntimeConfiguration) async -> PrivateAIStatus {
         PrivateAIStatus(
@@ -532,7 +658,9 @@ private struct UnavailableAIIntegrationShim: PrivateAIIntegrationProviding {
         )
     }
 
-    func loadedModelState() async -> PrivateAIIntegrationService.LoadedModelState? { nil }
+    func loadedModelState() async -> PrivateAIIntegrationService.LoadedModelState? {
+        nil
+    }
 
     func loadModel(_: PrivateAIRegisteredModel) async throws -> PrivateAIStatus {
         throw PrivateAIUnavailableError()
@@ -554,9 +682,11 @@ private struct UnavailableAIIntegrationShim: PrivateAIIntegrationProviding {
     }
 }
 
-// Accept the current provider bridge's name without changing existing callers or stored settings.
+/// Accept the current provider bridge's name without changing existing callers or stored settings.
 extension PrivateAIIntegrationService.RuntimeConfiguration {
-    var usesBoost: Bool { self.usesFluid1Boost }
+    var usesBoost: Bool {
+        self.usesFluid1Boost
+    }
 
     init(
         selectedProviderID: String,

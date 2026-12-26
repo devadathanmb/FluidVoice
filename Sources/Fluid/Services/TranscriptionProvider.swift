@@ -1,13 +1,13 @@
 import Foundation
 
-nonisolated enum ModelPreparationPhase: Sendable, Equatable {
+nonisolated enum ModelPreparationPhase: Equatable {
     case preparingDownload
     case downloading
     case optimizing
     case loading
 }
 
-nonisolated struct ModelPreparationProgress: Sendable, Equatable {
+nonisolated struct ModelPreparationProgress: Equatable {
     let phase: ModelPreparationPhase
     let fractionCompleted: Double?
 
@@ -53,7 +53,8 @@ final nonisolated class ModelPreparationProgressRelay: @unchecked Sendable {
                 return (true, nil)
             }
 
-            guard progress.phase == .downloading else { return (false, nil) }
+            // Within a step, only a changed percent goes out: downloads always count, other steps when they report one.
+            guard progress.phase == .downloading || progress.fractionCompleted != nil else { return (false, nil) }
 
             let percentage = Int((progress.fractionCompleted ?? 0) * 100)
             guard percentage != self.lastDeliveredPercentage else { return (false, nil) }
@@ -130,7 +131,7 @@ struct ASRTranscriptionResult {
     }
 }
 
-nonisolated struct ASRWordTiming: Sendable {
+nonisolated struct ASRWordTiming {
     let text: String
     let start: TimeInterval
     let end: TimeInterval
@@ -192,15 +193,41 @@ protocol TranscriptionProvider {
 
     /// Whether cancellation should discard an incomplete app-managed model cache.
     var shouldClearCacheAfterCancellation: Bool { get }
+
+    /// Whether live and final transcription execute heavy GPU/Metal compute that would contend
+    /// with concurrent local LLM Metal work (prewarm, live partial prefill, stop wake).
+    var usesGPUDuringTranscription: Bool { get }
 }
 
-// Default implementation for optional methods
+/// Optional capability for providers that maintain an incremental streaming session
+/// and can accept newly captured PCM deltas instead of full recording prefixes.
+protocol IncrementalStreamingPreviewProvider: TranscriptionProvider {
+    func incrementalPreviewDeltaStart(totalSampleCount: Int) -> Int?
+    func transcribeStreamingDelta(_ newSamples: [Float], totalSampleCount: Int) async throws -> ASRTranscriptionResult
+}
+
+/// Default implementation for optional methods
 extension TranscriptionProvider {
-    func modelsExistOnDisk() -> Bool { return false }
+    func modelsExistOnDisk() -> Bool {
+        return false
+    }
+
     func clearCache() async throws {}
-    var shouldClearCacheAfterCancellation: Bool { true }
-    var prefersNativeFileTranscription: Bool { false }
-    var supportsWordTimings: Bool { false }
+    var shouldClearCacheAfterCancellation: Bool {
+        true
+    }
+
+    var usesGPUDuringTranscription: Bool {
+        false
+    }
+
+    var prefersNativeFileTranscription: Bool {
+        false
+    }
+
+    var supportsWordTimings: Bool {
+        false
+    }
 
     func transcribeWithWordTimings(_ samples: [Float]) async throws -> (result: ASRTranscriptionResult, words: [ASRWordTiming]) {
         try (await self.transcribe(samples), [])

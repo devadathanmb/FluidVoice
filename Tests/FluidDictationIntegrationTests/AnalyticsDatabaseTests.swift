@@ -1,5 +1,6 @@
 @testable import FluidVoice_Debug
 import Foundation
+import SQLite3
 import XCTest
 
 final class AnalyticsDatabaseTests: XCTestCase {
@@ -139,7 +140,7 @@ final class AnalyticsDatabaseTests: XCTestCase {
         XCTAssertTrue(try self.events(in: database).isEmpty)
     }
 
-    func testDetailedOptOutPreservesAutomaticBetaPerformanceSummary() throws {
+    func testOptOutClearsUnfinishedBetaPerformanceSummary() throws {
         let database = try self.makeDatabase()
         let firstDay = Date(timeIntervalSince1970: 1_735_689_600)
         let secondDay = firstDay.addingTimeInterval(24 * 60 * 60)
@@ -150,14 +151,13 @@ final class AnalyticsDatabaseTests: XCTestCase {
             measuredAppVersion: "1.6.10-beta.1",
             at: firstDay
         )
-        try database.purgeDetailedAnalytics()
+        try database.purgeAll()
         try database.finalizeDays(before: secondDay)
 
-        let names = try self.events(in: database).map(\.name)
-        XCTAssertEqual(names, [AnalyticsEvent.dictationPerformanceDailySummary.rawValue])
+        XCTAssertTrue(try self.events(in: database).isEmpty)
     }
 
-    func testDetailedOptOutClearsInsertionAggregatesWithoutRemovingBetaPerformance() throws {
+    func testOptOutClearsQueuedAndPendingInsertionAndBetaPerformance() throws {
         let database = try self.makeDatabase()
         let firstDay = Date(timeIntervalSince1970: 1_735_689_600)
         let secondDay = firstDay.addingTimeInterval(24 * 60 * 60)
@@ -180,10 +180,9 @@ final class AnalyticsDatabaseTests: XCTestCase {
             )
         }
 
-        try database.purgeDetailedAnalytics()
+        try database.purgeAll()
 
-        let remainingNames = try self.events(in: database).map(\.name)
-        XCTAssertEqual(remainingNames, [AnalyticsEvent.dictationPerformanceDailySummary.rawValue])
+        XCTAssertTrue(try self.events(in: database).isEmpty)
 
         // A same-day opt-in must not resurrect either insertion or toggle-stop samples.
         try database.recordInsertionLatency(
@@ -197,9 +196,8 @@ final class AnalyticsDatabaseTests: XCTestCase {
 
         let events = try self.events(in: database)
         let betaSummaries = events.filter { $0.name == AnalyticsEvent.dictationPerformanceDailySummary.rawValue }
-        XCTAssertEqual(betaSummaries.count, 2)
-        XCTAssertTrue(betaSummaries.allSatisfy { $0.properties["asr_sample_count"] as? Int == 1 })
-        let insertionSummaries = events.filter { $0.name == AnalyticsEvent.insertionLatencyDailySummary.rawValue }
+        XCTAssertTrue(betaSummaries.isEmpty)
+        let insertionSummaries = try self.insertionSummaries(in: database)
         XCTAssertEqual(insertionSummaries.count, 1)
         let insertion = try XCTUnwrap(insertionSummaries.first)
         XCTAssertEqual(insertion.properties["request_count"] as? Int, 1)
@@ -217,11 +215,7 @@ final class AnalyticsDatabaseTests: XCTestCase {
         do {
             let database = try self.makeDatabase(
                 url: databaseURL,
-                systemConfiguration: AnalyticsSystemConfiguration(
-                    ramGB: 24,
-                    chip: "Apple M3 Pro",
-                    osVersion: "macOS 15.6.1"
-                )
+                osVersion: "macOS 15.6.1"
             )
             try database.recordDictationPerformance(
                 asrMilliseconds: 75,
@@ -233,11 +227,7 @@ final class AnalyticsDatabaseTests: XCTestCase {
 
         let upgraded = try self.makeDatabase(
             url: databaseURL,
-            systemConfiguration: AnalyticsSystemConfiguration(
-                ramGB: 24,
-                chip: "Apple M3 Pro",
-                osVersion: "macOS 16.0"
-            )
+            osVersion: "macOS 16.0"
         )
         try upgraded.finalizeDays(before: secondDay)
         let summary = try XCTUnwrap(
@@ -248,35 +238,106 @@ final class AnalyticsDatabaseTests: XCTestCase {
         XCTAssertEqual(summary.properties["measured_os_version"] as? String, "macOS 15.6.1")
     }
 
-    func testActivityIsDeduplicatedAndUsageIsAggregatedByDay() throws {
+    func testDetailedSummaryDoesNotContainAnActivityPing() throws {
         let database = try self.makeDatabase()
         let firstDay = Date(timeIntervalSince1970: 1_735_689_600) // 2025-01-01 UTC
         let secondDay = firstDay.addingTimeInterval(24 * 60 * 60)
-        let descriptor = AnalyticsModelDescriptor(provider: "Fluid Audio", model: "Parakeet TDT")
+        let transcription = AnalyticsModelDescriptor(provider: "Fluid Audio", model: "Parakeet TDT")
+        let ai = AnalyticsModelDescriptor(provider: "OpenAI", model: "gpt-x")
 
-        try database.recordActivity(.app, at: firstDay)
-        try database.recordActivity(.app, at: firstDay.addingTimeInterval(60))
-        try database.recordUsage(mode: .dictation, transcriptionModel: descriptor, aiModel: nil, at: firstDay)
-        try database.recordUsage(mode: .dictation, transcriptionModel: descriptor, aiModel: nil, at: firstDay)
+        try database.recordUsage(mode: .dictation, transcriptionModel: transcription, aiModel: ai, at: firstDay)
+        try database.recordUsage(mode: .dictation, transcriptionModel: transcription, aiModel: nil, at: firstDay)
+        try database.recordUsage(mode: .command, transcriptionModel: transcription, aiModel: nil, at: firstDay)
+        try database.recordInsertionLatency(
+            path: .direct,
+            outcome: .dispatched,
+            requestMilliseconds: 10,
+            readyMilliseconds: nil,
+            at: firstDay
+        )
+        try database.recordInsertionLatency(
+            path: .clipboard,
+            outcome: .pasteCommandFailed,
+            requestMilliseconds: 10,
+            readyMilliseconds: nil,
+            at: firstDay
+        )
+        XCTAssertTrue(try self.events(in: database).isEmpty)
+
         try database.finalizeDays(before: secondDay)
 
-        let events = try self.events(in: database)
-        XCTAssertEqual(events.filter { $0.name == AnalyticsEvent.activeUser.rawValue }.count, 1)
+        // Detailed summaries are ready right away rather than waiting for the week to end.
+        let events = try self.events(in: database, at: secondDay)
+        XCTAssertEqual(events.map(\.name), [AnalyticsEvent.dailySummary.rawValue])
+        let summary = try XCTUnwrap(events.first?.properties)
+        XCTAssertEqual(summary["summary_date"] as? String, "2025-01-01")
+        XCTAssertNil(summary["activity_kind"])
+        XCTAssertNil(summary["activity_date"])
+        XCTAssertEqual(summary["dictation_count"] as? Int, 2)
+        XCTAssertEqual(summary["command_count"] as? Int, 1)
+        XCTAssertEqual(summary["ram_gb"] as? Int, 24)
+        XCTAssertEqual(summary["chip"] as? String, "Apple M3 Pro")
+        XCTAssertNil(summary["$set"])
+        XCTAssertNil(summary["$geoip_disable"])
 
-        let usage = try XCTUnwrap(events.first { $0.name == AnalyticsEvent.usageDailySummary.rawValue })
-        XCTAssertEqual(usage.properties["dictation_count"] as? Int, 2)
-        XCTAssertEqual(usage.properties["command_count"] as? Int, 0)
-        XCTAssertEqual(usage.properties["ram_gb"] as? Int, 24)
-        XCTAssertEqual(usage.properties["chip"] as? String, "Apple M3 Pro")
+        XCTAssertEqual(summary["transcription_models"] as? [String], ["fluid_audio/parakeet_tdt"])
+        XCTAssertEqual(summary["ai_models"] as? [String], ["openai/gpt-x"])
+        let models = try XCTUnwrap(summary["model_usage"] as? [[String: Any]])
+        XCTAssertEqual(models.count, 3)
+        let dictationTranscription = try XCTUnwrap(models.first {
+            $0["role"] as? String == "transcription" && $0["mode"] as? String == "dictation"
+        })
+        XCTAssertEqual(dictationTranscription["provider"] as? String, "fluid_audio")
+        XCTAssertEqual(dictationTranscription["model"] as? String, "parakeet_tdt")
+        XCTAssertEqual(dictationTranscription["use_count"] as? Int, 2)
 
-        let personProperties = try XCTUnwrap(usage.properties["$set"] as? [String: Any])
-        XCTAssertEqual(personProperties["ram_gb"] as? Int, 24)
-        XCTAssertEqual(personProperties["chip"] as? String, "Apple M3 Pro")
+        XCTAssertEqual((summary["insertion_latency"] as? [[String: Any]])?.count, 2)
 
-        let model = try XCTUnwrap(events.first { $0.name == AnalyticsEvent.modelUsageDailySummary.rawValue })
-        XCTAssertEqual(model.properties["provider"] as? String, "fluid_audio")
-        XCTAssertEqual(model.properties["model"] as? String, "parakeet_tdt")
-        XCTAssertEqual(model.properties["use_count"] as? Int, 2)
+        let payload = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: XCTUnwrap(database.readyOutbox(limit: 1, at: secondDay).first).payload)
+                as? [String: Any]
+        )
+        XCTAssertEqual(payload["timestamp"] as? String, "2025-01-01T12:00:00Z")
+
+        try database.finalizeDays(before: secondDay.addingTimeInterval(60))
+        XCTAssertEqual(try self.events(in: database).count, 1)
+    }
+
+    func testYearReviewActivityJoinsTheDailySummary() throws {
+        let database = try self.makeDatabase()
+        let day = Date(timeIntervalSince1970: 1_735_689_600)
+        let events: [AnalyticsReviewEvent] = [
+            .available, .available, .played(.home), .played(.home), .played(.notification), .finished,
+            .closed(.meetings), .closed(.meetings), .closed(.finale), .shareOpened(.words),
+        ]
+        for event in events {
+            try database.recordReview(event, at: day)
+        }
+        XCTAssertTrue(try self.events(in: database).isEmpty)
+        try database.finalizeDays(before: day.addingTimeInterval(24 * 60 * 60))
+
+        let summaries = try self.events(in: database)
+        XCTAssertEqual(summaries.map(\.name), [AnalyticsEvent.dailySummary.rawValue])
+        let properties = try XCTUnwrap(summaries.first).properties
+        XCTAssertEqual(properties["year_review_available"] as? Bool, true)
+        XCTAssertEqual(properties["year_review_plays"] as? Int, 3)
+        XCTAssertEqual(properties["year_review_plays_home"] as? Int, 2)
+        XCTAssertEqual(properties["year_review_plays_notification"] as? Int, 1)
+        XCTAssertNil(properties["year_review_plays_stats"])
+        XCTAssertEqual(properties["year_review_finishes"] as? Int, 1)
+        XCTAssertEqual(properties["year_review_closed_on"] as? [String], ["finale", "meetings", "meetings"])
+        XCTAssertEqual(properties["year_review_share_opens"] as? Int, 1)
+        XCTAssertEqual(properties["year_review_shared_slides"] as? [String], ["words"])
+        XCTAssertNil(properties["dictation_count"])
+    }
+
+    func testOptOutClearsPendingYearReviewActivity() throws {
+        let database = try self.makeDatabase()
+        let day = Date(timeIntervalSince1970: 1_735_689_600)
+        try database.recordReview(.played(.stats), at: day)
+        try database.purgeAll()
+        try database.finalizeDays(before: day.addingTimeInterval(24 * 60 * 60))
+        XCTAssertTrue(try self.events(in: database).isEmpty)
     }
 
     func testInsertionLatencyIsAggregatedUntilTheDayIsFinalized() throws {
@@ -310,8 +371,8 @@ final class AnalyticsDatabaseTests: XCTestCase {
 
         try database.finalizeDays(before: secondDay)
         let summary = try XCTUnwrap(
-            try self.events(in: database).first {
-                $0.name == AnalyticsEvent.insertionLatencyDailySummary.rawValue
+            try self.insertionSummaries(in: database).first {
+                $0.name == AnalyticsEvent.dailySummary.rawValue
             }
         )
         XCTAssertEqual(summary.properties["latency_date"] as? String, "2025-01-01")
@@ -329,8 +390,8 @@ final class AnalyticsDatabaseTests: XCTestCase {
         XCTAssertEqual(summary.properties["ready_max_ms"] as? Int, 70)
 
         try database.finalizeDays(before: secondDay.addingTimeInterval(60))
-        let summaries = try self.events(in: database).filter {
-            $0.name == AnalyticsEvent.insertionLatencyDailySummary.rawValue
+        let summaries = try self.insertionSummaries(in: database).filter {
+            $0.name == AnalyticsEvent.dailySummary.rawValue
         }
         XCTAssertEqual(summaries.count, 1)
     }
@@ -363,8 +424,8 @@ final class AnalyticsDatabaseTests: XCTestCase {
         )
         try database.finalizeDays(before: secondDay)
 
-        let summaries = try self.events(in: database).filter {
-            $0.name == AnalyticsEvent.insertionLatencyDailySummary.rawValue
+        let summaries = try self.insertionSummaries(in: database).filter {
+            $0.name == AnalyticsEvent.dailySummary.rawValue
         }
         XCTAssertEqual(summaries.count, 3)
         XCTAssertTrue(summaries.contains {
@@ -435,8 +496,8 @@ final class AnalyticsDatabaseTests: XCTestCase {
         XCTAssertTrue(try self.events(in: database).isEmpty)
         try database.finalizeDays(before: secondDay)
 
-        let summaries = try self.events(in: database).filter {
-            $0.name == AnalyticsEvent.insertionLatencyDailySummary.rawValue &&
+        let summaries = try self.insertionSummaries(in: database).filter {
+            $0.name == AnalyticsEvent.dailySummary.rawValue &&
                 $0.properties["outcome"] as? String == "dispatched" &&
                 $0.properties["toggle_stop_to_dispatch_count"] != nil
         }
@@ -457,8 +518,8 @@ final class AnalyticsDatabaseTests: XCTestCase {
         XCTAssertEqual(fallback.properties["toggle_stop_to_dispatch_count"] as? Int, 1)
         XCTAssertEqual(fallback.properties["toggle_stop_to_dispatch_average_ms"] as? Double, 400)
 
-        let failedClipboard = try XCTUnwrap(try self.events(in: database).first {
-            $0.name == AnalyticsEvent.insertionLatencyDailySummary.rawValue &&
+        let failedClipboard = try XCTUnwrap(try self.insertionSummaries(in: database).first {
+            $0.name == AnalyticsEvent.dailySummary.rawValue &&
                 $0.properties["delivery_path"] as? String == "clipboard" &&
                 $0.properties["outcome"] as? String == "paste_command_failed"
         })
@@ -485,8 +546,8 @@ final class AnalyticsDatabaseTests: XCTestCase {
         do {
             let reopened = try self.makeDatabase(url: databaseURL)
             try reopened.finalizeDays(before: secondDay)
-            let summaries = try self.events(in: reopened).filter {
-                $0.name == AnalyticsEvent.insertionLatencyDailySummary.rawValue
+            let summaries = try self.insertionSummaries(in: reopened).filter {
+                $0.name == AnalyticsEvent.dailySummary.rawValue
             }
             XCTAssertEqual(summaries.count, 1)
             XCTAssertEqual(summaries.first?.properties["toggle_stop_to_dispatch_count"] as? Int, 1)
@@ -512,7 +573,8 @@ final class AnalyticsDatabaseTests: XCTestCase {
         let databaseURL = self.temporaryDirectory.appendingPathComponent("analytics.sqlite3")
         let database = try self.makeDatabase(url: databaseURL)
         let flushDate = Date()
-        try database.recordActivity(.app, at: flushDate.addingTimeInterval(-8 * 24 * 60 * 60))
+        try database.recordActivity(at: flushDate.addingTimeInterval(-8 * 24 * 60 * 60))
+        try database.finalizeDays(before: flushDate)
         let items = try database.readyOutbox(limit: 50, at: flushDate)
         XCTAssertEqual(items.count, 1)
 
@@ -526,22 +588,44 @@ final class AnalyticsDatabaseTests: XCTestCase {
         }
     }
 
-    func testDailyActivityWaitsForWeekEndWhileDetailedEventsRemainReady() throws {
+    func testUsageOnAlreadySummarizedDayIsStillSent() throws {
         let database = try self.makeDatabase()
         let monday = Date(timeIntervalSince1970: 1_736_121_600) // 2025-01-06 UTC
-        let nextMonday = monday.addingTimeInterval(7 * 24 * 60 * 60)
+        let tuesday = monday.addingTimeInterval(24 * 60 * 60)
 
-        try database.recordOnboardingStarted(origin: .firstRun, at: monday)
-        for dayOffset in 1..<7 {
-            try database.recordActivity(.app, at: monday.addingTimeInterval(Double(dayOffset * 24 * 60 * 60)))
-        }
+        try database.recordUsage(mode: .dictation, transcriptionModel: nil, aiModel: nil, at: monday)
+        try database.finalizeDays(before: tuesday)
 
-        let duringWeek = try self.events(in: database, at: nextMonday.addingTimeInterval(-1))
-        XCTAssertEqual(duringWeek.map(\.name), [AnalyticsEvent.onboardingStarted.rawValue])
+        // The clock moves back to Monday after it was summarized.
+        try database.recordUsage(mode: .command, transcriptionModel: nil, aiModel: nil, at: monday.addingTimeInterval(60))
+        try database.finalizeDays(before: tuesday)
 
-        let afterWeek = try self.events(in: database, at: nextMonday)
-        XCTAssertEqual(afterWeek.filter { $0.name == AnalyticsEvent.activeUser.rawValue }.count, 7)
-        XCTAssertEqual(afterWeek.filter { $0.name == AnalyticsEvent.onboardingStarted.rawValue }.count, 1)
+        let summaries = try self.events(in: database).filter { $0.name == AnalyticsEvent.dailySummary.rawValue }
+        XCTAssertEqual(summaries.count, 2)
+        XCTAssertTrue(summaries.allSatisfy { $0.properties["summary_date"] as? String == "2025-01-06" })
+        XCTAssertEqual(summaries.compactMap { $0.properties["command_count"] as? Int }.sorted(), [0, 1])
+
+        try database.finalizeDays(before: tuesday)
+        XCTAssertEqual(try self.events(in: database).count, 2)
+    }
+
+    func testOneDailyPingAcrossRestartRetryAndRepeatedActivity() throws {
+        let day = Date(timeIntervalSince1970: 1_736_121_600)
+        let url = self.temporaryDirectory.appendingPathComponent("days.sqlite3")
+        let first = try self.makeDatabase(url: url)
+        try first.recordActivity(at: day)
+        try first.recordActivity(at: day.addingTimeInterval(60))
+        let original = try first.readyOutbox(limit: 10, at: day)
+        XCTAssertEqual(original.count, 1)
+        try first.retry(ids: original.map(\.id), at: day)
+        let next = try self.makeDatabase(url: url)
+        try next.recordActivity(at: day.addingTimeInterval(120))
+        XCTAssertEqual(try next.readyOutbox(limit: 10, at: .distantFuture).map(\.id), original.map(\.id))
+        try next.acknowledgeUploaded(ids: original.map(\.id), at: day)
+        try next.recordActivity(at: day.addingTimeInterval(180))
+        XCTAssertTrue(try self.events(in: next).isEmpty)
+        try next.recordActivity(at: day.addingTimeInterval(86_400))
+        XCTAssertEqual(try self.events(in: next).map(\.name), ["active_user"])
     }
 
     func testInterruptedDownloadIsRecoveredWithoutDuration() throws {
@@ -568,7 +652,7 @@ final class AnalyticsDatabaseTests: XCTestCase {
         XCTAssertNil(finish.properties["duration_seconds"])
     }
 
-    func testDownloadFinishBeforeStartStillProducesOneCompletePair() throws {
+    func testDownloadFinishBeforeStartProducesOnlyOneFinishedEvent() throws {
         let database = try self.makeDatabase()
         let id = UUID().uuidString.lowercased()
         let descriptor = AnalyticsModelDescriptor(provider: "whisper", model: "large")
@@ -589,9 +673,10 @@ final class AnalyticsDatabaseTests: XCTestCase {
             at: finishedAt.addingTimeInterval(1)
         )
 
+        try database.recoverInterruptedModelDownloads(at: finishedAt.addingTimeInterval(2))
+
         let events = try self.events(in: database)
-        XCTAssertEqual(events.filter { $0.name == AnalyticsEvent.modelDownloadStarted.rawValue }.count, 1)
-        XCTAssertEqual(events.filter { $0.name == AnalyticsEvent.modelDownloadFinished.rawValue }.count, 1)
+        XCTAssertEqual(events.map(\.name), [AnalyticsEvent.modelDownloadFinished.rawValue])
         let finish = try XCTUnwrap(events.first { $0.name == AnalyticsEvent.modelDownloadFinished.rawValue })
         XCTAssertEqual(finish.properties["duration_seconds"] as? Double, 25)
     }
@@ -766,23 +851,14 @@ final class AnalyticsDatabaseTests: XCTestCase {
         XCTAssertEqual(tryout.properties["duration_bucket"] as? String, "30s_plus")
     }
 
-    func testDetailedConsentGateRejectsWorkQueuedBeforeOptOut() {
-        let gate = DetailedAnalyticsConsentGate()
-        let queuedGeneration = gate.currentGeneration
-        let currentGeneration = gate.advance()
-
-        XCTAssertFalse(gate.accepts(queuedGeneration))
-        XCTAssertTrue(gate.accepts(currentGeneration))
-    }
-
-    func testPurgingDetailedAnalyticsPreservesOnlyDailyActivity() throws {
+    func testOptOutClearsActivityUsageAndDownloads() throws {
         let database = try self.makeDatabase()
         let firstDay = Date(timeIntervalSince1970: 1_735_689_600) // 2025-01-01 UTC
         let secondDay = firstDay.addingTimeInterval(24 * 60 * 60)
         let descriptor = AnalyticsModelDescriptor(provider: "Fluid Audio", model: "Parakeet TDT")
         let downloadID = UUID().uuidString.lowercased()
 
-        try database.recordActivity(.app, at: firstDay)
+        try database.recordActivity(at: firstDay)
         try database.recordUsage(mode: .dictation, transcriptionModel: descriptor, aiModel: nil, at: firstDay)
         try database.recordOnboardingStarted(origin: .firstRun, at: firstDay)
         try database.recordOnboardingStepViewed(.welcome, origin: .firstRun, at: firstDay)
@@ -794,25 +870,316 @@ final class AnalyticsDatabaseTests: XCTestCase {
         )
         try database.finalizeDays(before: secondDay)
 
-        try database.purgeDetailedAnalytics()
+        try database.purgeAll()
 
-        var events = try self.events(in: database)
-        XCTAssertEqual(events.map(\.name), [AnalyticsEvent.activeUser.rawValue])
+        try database.recoverInterruptedModelDownloads(at: secondDay)
+        XCTAssertTrue(try self.events(in: database).isEmpty)
+        try database.recordActivity(at: firstDay)
+        try database.finalizeDays(before: secondDay)
+        let events = try self.events(in: database)
+        XCTAssertEqual(events.count, 1)
+        XCTAssertEqual(events.first?.name, "active_user")
+    }
 
-        try database.recordActivity(.coreAction, at: firstDay.addingTimeInterval(60))
-        try database.finalizeDays(before: secondDay.addingTimeInterval(24 * 60 * 60))
+    private func assertBasic(_ properties: [String: Any], file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertEqual(properties["$geoip_disable"] as? Bool, true, file: file, line: line)
+        for key in ["ram_gb", "chip", "$set"] {
+            XCTAssertNil(properties[key], key, file: file, line: line)
+        }
+    }
 
-        events = try self.events(in: database)
-        XCTAssertEqual(events.map(\.name), [AnalyticsEvent.activeUser.rawValue])
+    func testActivityOnlyReportNeverReadsHardware() throws {
+        let database = try self.makeDatabase()
+        let day = Date(timeIntervalSince1970: 1_735_689_600)
+        try database.recordActivity(at: day)
+        try database.finalizeDays(before: day.addingTimeInterval(86_400))
+        let item = try XCTUnwrap(database.readyOutbox(limit: 1, at: .distantFuture).first)
+        func unexpectedRead() -> AnalyticsSystemConfiguration {
+            XCTFail("Basic uploads must not query hardware")
+            return AnalyticsSystemConfiguration(ramGB: 0, chip: "unexpected")
+        }
+        let payload = try item.eventForUpload(hardware: unexpectedRead())
+        let properties = try XCTUnwrap(payload["properties"] as? [String: Any])
+        self.assertBasic(properties)
+        XCTAssertEqual(properties["distinct_id"] as? String, "test-install-id")
+        XCTAssertEqual(properties["activity_date"] as? String, "2025-01-01")
+        XCTAssertEqual(Set(properties.keys), ["distinct_id", "activity_date", "$geoip_disable", "$process_person_profile"])
+        XCTAssertEqual(properties["$process_person_profile"] as? Bool, false)
+        XCTAssertEqual(payload["timestamp"] as? String, "2025-01-01T00:00:00Z")
+    }
+
+    func testLegacyAndMixedBatchesUsePerEventPrivacyOnEveryRetry() throws {
+        let hardware = AnalyticsSystemConfiguration(ramGB: 24, chip: "Apple M3 Pro")
+        for (name, detailed) in [
+            ("daily_summary", false),
+            ("dictation_performance_daily_summary", false),
+            ("onboarding_started", true),
+            ("model_download_finished", true),
+            ("unknown", false),
+        ] {
+            let properties: [String: Any] = ["chip": "old", "ram_gb": 8, "$set": ["chip": "old", "ram_gb": 8]]
+            let data = try JSONSerialization.data(withJSONObject: ["event": name, "properties": properties])
+            let item = AnalyticsOutboxItem(id: "retry", payload: data)
+            for _ in 0..<2 {
+                let payload = try item.eventForUpload(hardware: hardware)
+                let sent = try XCTUnwrap(payload["properties"] as? [String: Any])
+                if detailed {
+                    XCTAssertEqual(sent["chip"] as? String, hardware.chip)
+                    XCTAssertEqual(sent["ram_gb"] as? Int, hardware.ramGB)
+                    XCTAssertNil(sent["$set"])
+                    XCTAssertNil(sent["$geoip_disable"])
+                } else {
+                    self.assertBasic(sent)
+                }
+            }
+        }
+    }
+
+    func testUpgradeDropsOldActivityAndPreservesDetailedReports() throws {
+        let url = self.temporaryDirectory.appendingPathComponent("legacy.sqlite3")
+        let day = Date(timeIntervalSince1970: 1_735_689_600)
+        do {
+            let database = try self.makeDatabase(url: url)
+            try database.recordActivity(at: day)
+            try database.recordUsage(mode: .dictation, transcriptionModel: nil, aiModel: nil, at: day)
+            try database.finalizeDays(before: day.addingTimeInterval(86_400))
+        }
+        var legacy: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(url.path, &legacy), SQLITE_OK)
+        let sql = """
+        PRAGMA user_version = 0;
+        INSERT INTO outbox (event_id, event_name, payload, created_at)
+        VALUES ('legacy', 'daily_summary', CAST('{"event":"daily_summary","properties":{"activity_date":"2025-01-01"}}' AS BLOB), 0);
+        CREATE TABLE daily_activity(day TEXT PRIMARY KEY, activity_kind TEXT);
+        INSERT INTO daily_activity VALUES ('2025-01-01', 'core_action');
+        UPDATE outbox SET payload = CAST(json_set(CAST(payload AS TEXT),
+            '$.properties.chip', 'legacy', '$.properties.ram_gb', 8,
+            '$.properties."$set"', json_object('chip', 'legacy', 'ram_gb', 8)) AS BLOB);
+        """
+        XCTAssertEqual(sqlite3_exec(legacy, sql, nil, nil, nil), SQLITE_OK)
+        sqlite3_close(legacy)
+
+        for _ in 0..<2 {
+            let database = try self.makeDatabase(url: url)
+            try database.finalizeDays(before: day.addingTimeInterval(86_400))
+            let items = try database.readyOutbox(limit: 2, at: .distantFuture)
+            XCTAssertEqual(items.count, 1)
+            let item = try XCTUnwrap(items.first)
+            let stored = try XCTUnwrap(JSONSerialization.jsonObject(with: item.payload) as? [String: Any])
+            let properties = try XCTUnwrap(stored["properties"] as? [String: Any])
+            XCTAssertEqual(properties["summary_date"] as? String, "2025-01-01")
+            XCTAssertEqual(properties["dictation_count"] as? Int, 1)
+            XCTAssertNil(properties["chip"])
+            XCTAssertNil(properties["ram_gb"])
+            XCTAssertNil(properties["$set"])
+        }
+    }
+
+    private func makeDefaults() throws -> UserDefaults {
+        let suite = "AnalyticsTests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        self.addTeardownBlock { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        return defaults
+    }
+
+    private func context(id: String) -> AnalyticsContext {
+        AnalyticsContext(
+            config: AnalyticsConfig(postHogApiKey: "test", postHogHost: "https://analytics.invalid"),
+            distinctID: id,
+            appVersion: "1.6.10-beta.1",
+            collectsBetaPerformance: true
+        )
+    }
+
+    func testExistingAnalyticsChoicesAndDefaultSurviveUpgrade() throws {
+        for choice: Bool? in [nil, true, false] {
+            let defaults = try self.makeDefaults()
+            defaults.set(choice, forKey: "ShareAnonymousAnalytics")
+            defaults.set("previous", forKey: "AnalyticsAnonymousInstallID")
+            let identity = AnalyticsIdentityStore(defaults: defaults)
+            let daily = AnalyticsIdentityStore(defaults: defaults, report: .daily)
+            XCTAssertEqual(daily.installID != nil, choice != false)
+            XCTAssertNotEqual(daily.installID, "previous")
+            XCTAssertEqual(identity.installID, choice == false ? nil : "previous")
+            XCTAssertEqual(identity.needsPurge, choice == false)
+            XCTAssertEqual(defaults.string(forKey: "AnalyticsAnonymousInstallID"), identity.installID)
+        }
+    }
+
+    func testDailyAndDetailedChoicesRemainIndependentAcrossRestarts() throws {
+        for dailyOn in [true, false] {
+            for detailedOn in [true, false] {
+                let defaults = try self.makeDefaults()
+                let daily = AnalyticsIdentityStore(defaults: defaults, report: .daily)
+                let detailed = AnalyticsIdentityStore(defaults: defaults)
+                let originalDaily = try XCTUnwrap(daily.installID)
+                let originalDetailed = try XCTUnwrap(detailed.installID)
+                XCTAssertNotEqual(originalDaily, originalDetailed)
+                detailed.setEnabled(detailedOn)
+                daily.setEnabled(dailyOn)
+                let reopened = AnalyticsIdentityStore(defaults: defaults, report: .daily)
+                XCTAssertEqual(reopened.installID, dailyOn ? originalDaily : nil)
+                XCTAssertEqual(AnalyticsIdentityStore(defaults: defaults).installID, detailedOn ? originalDetailed : nil)
+                reopened.setEnabled(true)
+                if !dailyOn { XCTAssertNotEqual(reopened.installID, originalDaily) }
+                XCTAssertEqual(detailed.installID, detailedOn ? originalDetailed : nil)
+            }
+        }
+    }
+
+    func testDailyOptOutCancelsOnlyItsOwnPingAndRejectsStaleWork() async throws {
+        let defaults = try self.makeDefaults()
+        let daily = AnalyticsIdentityStore(defaults: defaults, report: .daily)
+        let detailed = AnalyticsIdentityStore(defaults: defaults)
+        let detailID = try XCTUnwrap(detailed.installID)
+        let url = self.temporaryDirectory.appendingPathComponent("daily.sqlite3")
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [PendingAnalyticsUpload.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let context = try self.context(id: XCTUnwrap(daily.installID))
+        let core = AnalyticsCore(identity: daily, storageURL: url, session: session)
+        await core.recordOnboardingStarted(origin: .firstRun, context: context)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        let started = self.expectation(forNotification: PendingAnalyticsUpload.started, object: nil)
+        let cancelled = self.expectation(forNotification: PendingAnalyticsUpload.cancelled, object: nil)
+        let upload = Task { await core.recordActivity(context: context) }
+        await self.fulfillment(of: [started], timeout: 3)
+        let database = try self.makeDatabase(url: url)
+        XCTAssertEqual(try self.events(in: database).map(\.name), ["active_user"])
+        daily.setEnabled(false)
+        await core.bootstrap(context: nil)
+        await self.fulfillment(of: [cancelled], timeout: 3)
+        await upload.value
+        await core.recordActivity(context: context)
+        XCTAssertTrue(try self.events(in: database).isEmpty)
+        XCTAssertEqual(detailed.installID, detailID)
+    }
+
+    func testDisabledStartupAndStaleWorkDoNotCreateAnalytics() async throws {
+        let defaults = try self.makeDefaults()
+        defaults.set(false, forKey: "ShareAnonymousAnalytics")
+        let identity = AnalyticsIdentityStore(defaults: defaults)
+        let url = self.temporaryDirectory.appendingPathComponent("disabled.sqlite3")
+        let core = AnalyticsCore(identity: identity, storageURL: url)
+        let stale = self.context(id: "old")
+        await core.bootstrap(context: nil)
+        await core.bootstrap(context: stale)
+        await core.recordActivity(context: stale)
+        await core.recordUsage(mode: .dictation, transcriptionModel: nil, aiModel: nil, context: stale)
+        await core.recordBetaDictationPerformance(fluidModel: .mini, tokensPerSecond: 10, context: stale)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        XCTAssertNil(defaults.string(forKey: "AnalyticsAnonymousInstallID"))
+    }
+
+    func testPreviouslyDisabledLaunchPurgesLegacyQueueBeforeAnyUpload() async throws {
+        let url = self.temporaryDirectory.appendingPathComponent("disabled.sqlite3")
+        let defaults = try self.makeDefaults()
+        defaults.set(false, forKey: "ShareAnonymousAnalytics")
+        let identity = AnalyticsIdentityStore(defaults: defaults)
+        identity.ensureFirstOpenRecorded()
+        let database = try self.makeDatabase(url: url)
+        try database.recordActivity(at: Date(timeIntervalSince1970: 1_735_689_600))
+        try database.recordOnboardingStarted(origin: .firstRun, at: Date())
+        XCTAssertFalse(try self.events(in: database).isEmpty)
+        let core = AnalyticsCore(identity: identity, storageURL: url)
+        await core.bootstrap(context: nil)
+        XCTAssertTrue(try self.events(in: database).isEmpty)
+        XCTAssertFalse(identity.needsPurge)
+        XCTAssertNotNil(identity.firstOpenAt)
+        XCTAssertNil(identity.installID)
+    }
+
+    func testRapidReenableAndRelaunchRejectOldWorkAndPurgeBeforeNewEvents() async throws {
+        let defaults = try self.makeDefaults()
+        let identity = AnalyticsIdentityStore(defaults: defaults)
+        let stale = try self.context(id: XCTUnwrap(identity.installID))
+        let url = self.temporaryDirectory.appendingPathComponent("rapid.sqlite3")
+        let database = try self.makeDatabase(url: url)
+        try database.recordOnboardingStarted(origin: .firstRun, at: Date())
+        identity.setEnabled(false)
+        XCTAssertNil(identity.installID)
+        identity.setEnabled(true)
+        identity.didPurge(for: nil)
+        let reopened = AnalyticsIdentityStore(defaults: defaults)
+        XCTAssertTrue(reopened.needsPurge)
+        let fresh = try self.context(id: XCTUnwrap(reopened.installID))
+        XCTAssertNotEqual(fresh.distinctID, stale.distinctID)
+        let core = AnalyticsCore(identity: reopened, storageURL: url)
+        await core.recordUsage(mode: .command, transcriptionModel: nil, aiModel: nil, context: fresh)
+        await core.recordUsage(mode: .dictation, transcriptionModel: nil, aiModel: nil, context: stale)
+        await core.recordBetaDictationPerformance(fluidModel: .mini, tokensPerSecond: 42, context: stale)
+        await core.bootstrap(context: nil)
+        XCTAssertFalse(reopened.needsPurge)
+        try database.finalizeDays(before: Date().addingTimeInterval(172_800))
+        let events = try self.events(in: database)
+        XCTAssertEqual(events.count, 1)
+        XCTAssertEqual(events.first?.properties["command_count"] as? Int, 1)
+        XCTAssertEqual(events.first?.properties["dictation_count"] as? Int, 0)
+        reopened.setEnabled(false)
+        await core.bootstrap(context: nil)
+        XCTAssertTrue(try self.events(in: database).isEmpty)
+    }
+
+    func testOptOutCancelsInFlightUploadAndDiscardsRetries() async throws {
+        let identity = try AnalyticsIdentityStore(defaults: self.makeDefaults())
+        let context = try self.context(id: XCTUnwrap(identity.installID))
+        let url = self.temporaryDirectory.appendingPathComponent("upload.sqlite3")
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [PendingAnalyticsUpload.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let core = AnalyticsCore(identity: identity, storageURL: url, session: session)
+        let started = self.expectation(forNotification: PendingAnalyticsUpload.started, object: nil)
+        let cancelled = self.expectation(forNotification: PendingAnalyticsUpload.cancelled, object: nil)
+        await core.recordOnboardingStarted(origin: .firstRun, context: context)
+        let upload = Task { await core.bootstrap(context: context) }
+        await self.fulfillment(of: [started], timeout: 3)
+        identity.setEnabled(false)
+        await core.bootstrap(context: nil)
+        await self.fulfillment(of: [cancelled], timeout: 3)
+        await upload.value
+        let database = try self.makeDatabase(url: url)
+        XCTAssertTrue(try self.events(in: database).isEmpty)
+    }
+
+    func testInaccessibleQueueDoesNotClearPendingPurge() async throws {
+        let identity = try AnalyticsIdentityStore(defaults: self.makeDefaults())
+        identity.setEnabled(false)
+        // An unresolvable parent makes fileExists return false even though the queue may still exist.
+        let parent = self.temporaryDirectory.appendingPathComponent("loop")
+        try FileManager.default.createSymbolicLink(atPath: parent.path, withDestinationPath: "loop")
+        let url = parent.appendingPathComponent("analytics.sqlite3")
+        let core = AnalyticsCore(identity: identity, storageURL: url)
+        await core.bootstrap(context: nil)
+        XCTAssertTrue(identity.needsPurge)
+        try FileManager.default.removeItem(at: parent)
+        await core.bootstrap(context: nil)
+        XCTAssertFalse(identity.needsPurge)
+    }
+
+    func testFailedPurgeStaysPendingUntilStorageRecovers() async throws {
+        let defaults = try self.makeDefaults()
+        let identity = AnalyticsIdentityStore(defaults: defaults)
+        identity.setEnabled(false)
+        identity.setEnabled(true)
+        let fresh = try self.context(id: XCTUnwrap(identity.installID))
+        let url = self.temporaryDirectory.appendingPathComponent("blocked")
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+        let core = AnalyticsCore(identity: identity, storageURL: url)
+        await core.recordUsage(mode: .command, transcriptionModel: nil, aiModel: nil, context: fresh)
+        XCTAssertTrue(identity.needsPurge)
+        try FileManager.default.removeItem(at: url)
+        await core.recordUsage(mode: .command, transcriptionModel: nil, aiModel: nil, context: fresh)
+        XCTAssertFalse(identity.needsPurge)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+        identity.setEnabled(false)
+        await core.bootstrap(context: nil)
     }
 
     private func makeDatabase(
         url: URL? = nil,
-        systemConfiguration: AnalyticsSystemConfiguration = AnalyticsSystemConfiguration(
-            ramGB: 24,
-            chip: "Apple M3 Pro",
-            osVersion: "macOS 15.6.1"
-        )
+        osVersion: String = "macOS 15.6.1"
     ) throws -> AnalyticsDatabase {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
@@ -821,9 +1188,24 @@ final class AnalyticsDatabaseTests: XCTestCase {
             url: url ?? self.temporaryDirectory.appendingPathComponent("analytics.sqlite3"),
             distinctID: "test-install-id",
             appVersion: "test",
-            systemConfiguration: systemConfiguration,
+            osVersion: osVersion,
             calendar: calendar
         )
+    }
+
+    /// Flattens each daily summary's `insertion_latency` entries, tagging them with the summary date.
+    private func insertionSummaries(
+        in database: AnalyticsDatabase
+    ) throws -> [(name: String, properties: [String: Any])] {
+        try self.events(in: database)
+            .filter { $0.name == AnalyticsEvent.dailySummary.rawValue }
+            .flatMap { summary in
+                (summary.properties["insertion_latency"] as? [[String: Any]] ?? []).map { entry in
+                    var properties = entry
+                    properties["latency_date"] = summary.properties["summary_date"]
+                    return (summary.name, properties)
+                }
+            }
     }
 
     private func events(
@@ -831,10 +1213,28 @@ final class AnalyticsDatabaseTests: XCTestCase {
         at date: Date = .distantFuture
     ) throws -> [(name: String, properties: [String: Any])] {
         try database.readyOutbox(limit: 100, at: date).map { item in
-            let object = try XCTUnwrap(JSONSerialization.jsonObject(with: item.payload) as? [String: Any])
+            let object = try item.eventForUpload(
+                hardware: AnalyticsSystemConfiguration(ramGB: 24, chip: "Apple M3 Pro")
+            )
             let name = try XCTUnwrap(object["event"] as? String)
             let properties = try XCTUnwrap(object["properties"] as? [String: Any])
             return (name, properties)
         }
+    }
+}
+
+private nonisolated class PendingAnalyticsUpload: URLProtocol {
+    static let started = Notification.Name("PendingAnalyticsUploadStarted")
+    static let cancelled = Notification.Name("PendingAnalyticsUploadCancelled")
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        NotificationCenter.default.post(name: Self.started, object: nil)
+    }
+
+    override func stopLoading() {
+        NotificationCenter.default.post(name: Self.cancelled, object: nil)
     }
 }

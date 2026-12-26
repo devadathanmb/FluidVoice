@@ -101,11 +101,11 @@ final class SettingsStore: ObservableObject {
     private static func estimatedPrivateAIInputTokens(for inputText: String) -> Int {
         let segments = inputText.split { $0.isWhitespace || $0.isNewline }
         let wordBasedEstimate = Int((Double(segments.count) / 0.75).rounded(.up))
-        // Keep the existing prose estimate, but charge long unbroken input by UTF-8 size so
-        // URLs, identifiers, and languages without whitespace cannot look like a single token.
+        // Short words with multibyte characters can also span several tokens.
+        // Keep the prose estimate for ordinary ASCII words.
         let denseSegmentEstimate = segments.reduce(into: 0) { estimate, segment in
             let byteCount = segment.utf8.count
-            if byteCount > Self.privateAIDenseSegmentByteThreshold {
+            if byteCount > Self.privateAIDenseSegmentByteThreshold || !segment.unicodeScalars.allSatisfy(\.isASCII) {
                 estimate += (byteCount + Self.privateAIDenseBytesPerToken - 1)
                     / Self.privateAIDenseBytesPerToken
             } else {
@@ -261,7 +261,9 @@ final class SettingsStore: ObservableObject {
 
     /// Shared user-facing names; persisted selection IDs remain independent.
     enum DictationModeLabels {
-        static let externalDefault = "Default"
+        static let externalDefault = "External default"
+        /// The overlay pill's short form, as Smart is for Smart — Fluid-1.
+        static let external = "External"
         static let smart = "Smart"
         static let smartWithModel = "\(smart) — Fluid-1"
     }
@@ -478,6 +480,7 @@ final class SettingsStore: ObservableObject {
             } else {
                 self.defaults.removeObject(forKey: Keys.dictationPromptConfigurations)
             }
+            self.pruneAutoSendDictationShortcuts()
         }
     }
 
@@ -549,7 +552,7 @@ final class SettingsStore: ObservableObject {
     func dictationPromptConfigurationKey(for selection: DictationPromptSelection) -> String? {
         switch selection {
         case .off:
-            return nil
+            return "__off__"
         case .privateAI:
             return "__privateAI__"
         case .default:
@@ -561,6 +564,9 @@ final class SettingsStore: ObservableObject {
     }
 
     func dictationPromptSelection(forConfigurationKey key: String) -> DictationPromptSelection? {
+        if key == "__off__" {
+            return .off
+        }
         if key == "__privateAI__" {
             return .privateAI
         }
@@ -612,19 +618,10 @@ final class SettingsStore: ObservableObject {
 
     func dictationPromptShortcutAssignments() -> [(selection: DictationPromptSelection, shortcut: HotkeyShortcut)] {
         self.dictationPromptConfigurations.compactMap { key, configuration in
-            guard let shortcut = configuration.shortcut, !shortcut.requiresModifierForRecording else { return nil }
-            if key == "__default__" {
-                return (.default, shortcut)
-            }
-            if key == "__privateAI__" {
-                return (.privateAI, shortcut)
-            }
-            if key.hasPrefix("profile:") {
-                let id = String(key.dropFirst("profile:".count))
-                guard self.dictationPromptProfiles.contains(where: { $0.id == id && $0.mode.normalized == .dictate }) else { return nil }
-                return (.profile(id), shortcut)
-            }
-            return nil
+            guard let shortcut = configuration.shortcut, !shortcut.requiresModifierForRecording,
+                  let selection = self.dictationPromptSelection(forConfigurationKey: key)
+            else { return nil }
+            return (selection, shortcut)
         }
     }
 
@@ -753,6 +750,12 @@ final class SettingsStore: ObservableObject {
         return self.dictationPromptProfiles.first(where: { $0.id == id && $0.mode.normalized == .dictate })
     }
 
+    /// “Use this model” picks the primary shortcut's built-in style. The custom style list
+    /// still limits external prompts and the independently configured second shortcut.
+    private func usesCleanupStylesOutsideAppRules(for slot: DictationShortcutSlot) -> Bool {
+        slot == .primary || self.promptRoutingScope(for: .dictate) == .allApps
+    }
+
     func resolvedDictationPromptSelection(for slot: DictationShortcutSlot, appBundleID: String?, privateAIAvailable: Bool? = nil) -> DictationPromptSelection {
         if let manual = DictationAppSession.shared.choice(for: slot, appID: appBundleID) { return manual }
         let selection = self.dictationPromptSelection(for: slot, privateAIAvailable: privateAIAvailable)
@@ -760,12 +763,29 @@ final class SettingsStore: ObservableObject {
         let appOnly = self.promptRoutingScope(for: .dictate) == .selectedAppsOnly
         guard appOnly || Self.dictationSelectionSupportsAppOverride(selection) else { return selection }
         guard let binding = self.appPromptBinding(for: .dictate, appBundleID: appBundleID) else {
+            if selection == .privateAI {
+                return self.usesCleanupStylesOutsideAppRules(for: slot) && self.cleansUp(forApp: appBundleID) ? .privateAI : .off
+            }
             return appOnly ? .off : selection
         }
         guard let id = binding.promptID,
               self.dictationPromptProfiles.contains(where: { $0.id == id && $0.mode.normalized == .dictate })
         else { return .default }
         return .profile(id)
+    }
+
+    /// Whether Cleanup Styles decide this dictation, so their tone and email format apply. A tab set to No cleanup
+    /// still decides it; your own prompt, an AI provider's style or cleanup turned off run instead.
+    func dictationFollowsCleanupStyles(for slot: DictationShortcutSlot, appBundleID: String?, privateAIAvailable: Bool? = nil) -> Bool {
+        let selection = self.resolvedDictationPromptSelection(for: slot, appBundleID: appBundleID, privateAIAvailable: privateAIAvailable)
+        if selection == .privateAI { return true }
+        // The on-device route resolves to off, with nothing else in its place, only for a tab set to No cleanup.
+        return selection == .off
+            && DictationAppSession.shared.choice(for: slot, appID: appBundleID) == nil
+            && self.dictationPromptSelection(for: slot, privateAIAvailable: privateAIAvailable) == .privateAI
+            && self.usesCleanupStylesOutsideAppRules(for: slot)
+            && self.appPromptBinding(for: .dictate, appBundleID: appBundleID) == nil
+            && !self.cleansUp(forApp: appBundleID)
     }
 
     private func manualDictationPromptBody(_ selection: DictationPromptSelection, system: Bool) -> String {
@@ -812,10 +832,18 @@ final class SettingsStore: ObservableObject {
     }
 
     func dictationOverlayLabel(for slot: DictationShortcutSlot, appBundleID: String?) -> String {
-        let selection = self.resolvedDictationPromptSelection(for: slot, appBundleID: appBundleID)
-        guard selection != .off else { return "Basic" }
         let route = DictationProviderRoute.resolve(settings: self, dictationSlot: slot, appBundleID: appBundleID)
-        let mode = self.dictationPromptDisplayName(for: slot, appBundleID: appBundleID)
+        return self.dictationOverlayLabel(for: slot, appBundleID: appBundleID, route: route, privateAIAvailable: nil)
+    }
+
+    func dictationOverlayLabel(
+        for slot: DictationShortcutSlot,
+        appBundleID: String?,
+        route: DictationProviderRoute,
+        privateAIAvailable: Bool?
+    ) -> String {
+        guard !route.model.isEmpty else { return "Basic" }
+        let mode = self.dictationPromptDisplayName(for: slot, appBundleID: appBundleID, privateAIAvailable: privateAIAvailable)
         let modelName = PrivateAIModelRegistry.model(id: route.model)?.displayName ?? route.model
         let model = modelName.replacingOccurrences(of: "Fluid-1 ", with: "")
         // An unroutable selection runs no cleanup at all, so it reads as Basic rather than
@@ -832,7 +860,7 @@ final class SettingsStore: ObservableObject {
                 let name = profile.name.trimmingCharacters(in: .whitespacesAndNewlines)
                 return name.isEmpty ? "Untitled" : name
             }
-            return "Default"
+            return DictationModeLabels.external
         case .privateAI:
             if self.isAppDictationPromptBindingActive(for: slot, appBundleID: appBundleID, privateAIAvailable: privateAIAvailable) {
                 if let profile = self.resolvedDictationPromptProfile(for: slot, appBundleID: appBundleID, privateAIAvailable: privateAIAvailable) {
@@ -911,6 +939,8 @@ final class SettingsStore: ObservableObject {
         let cleanedPromptID = promptID?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedPromptID = (cleanedPromptID?.isEmpty == true) ? nil : cleanedPromptID
         let now = Date()
+        // An app follows one rule: giving it its own dictation style takes it out of its cleanup mode.
+        if normalizedMode == .dictate { self.removeAppFromCleanupModes(normalizedBundleID) }
 
         var bindings = self.appPromptBindings
         if let idx = bindings.firstIndex(where: {
@@ -1320,16 +1350,16 @@ final class SettingsStore: ObservableObject {
         }
     }
 
-    func effectiveDictationSystemPrompt(for slot: DictationShortcutSlot, appBundleID: String? = nil) -> String {
+    func effectiveDictationSystemPrompt(for slot: DictationShortcutSlot, appBundleID: String? = nil, privateAIAvailable: Bool? = nil) -> String {
         if let manual = DictationAppSession.shared.choice(for: slot, appID: appBundleID) {
             return self.manualDictationPromptBody(manual, system: true)
         }
         if self.promptRoutingScope(for: .dictate) == .selectedAppsOnly {
-            guard self.dictationPromptSelection(for: slot) != .off else { return "" }
+            guard self.dictationPromptSelection(for: slot, privateAIAvailable: privateAIAvailable) != .off else { return "" }
             return self.effectiveSystemPrompt(for: .dictate, appBundleID: appBundleID)
         }
 
-        switch self.dictationPromptSelection(for: slot) {
+        switch self.dictationPromptSelection(for: slot, privateAIAvailable: privateAIAvailable) {
         case .off, .default, .privateAI:
             return self.effectiveSystemPrompt(for: .dictate, appBundleID: appBundleID)
         case let .profile(promptID):
@@ -1528,20 +1558,14 @@ final class SettingsStore: ObservableObject {
         }
     }
 
-    /// Detailed anonymous analytics toggle (default: ON). The daily activity signal is always enabled.
-    /// Uses default-true semantics so existing installs upgrading to analytics do not default to OFF.
-    var shareDetailedAnalytics: Bool {
-        get {
-            let value = self.defaults.object(forKey: Keys.shareAnonymousAnalytics)
-            if value == nil {
-                return true
-            }
-            return self.defaults.bool(forKey: Keys.shareAnonymousAnalytics)
-        }
-        set {
-            objectWillChange.send()
-            self.defaults.set(newValue, forKey: Keys.shareAnonymousAnalytics)
-        }
+    func shares(_ report: AnalyticsReport) -> Bool {
+        report.store.installID != nil
+    }
+
+    func setSharing(_ enabled: Bool, for report: AnalyticsReport) {
+        guard enabled != self.shares(report) else { return }
+        self.objectWillChange.send()
+        AnalyticsService.shared.setEnabled(enabled, for: report)
     }
 
     var privateAIInterestCaptured: Bool {
@@ -1907,6 +1931,30 @@ final class SettingsStore: ObservableObject {
         }
     }
 
+    var autoSendDictationShortcuts: [HotkeyShortcut] {
+        get { DictationAutoSendPreferences(defaults: self.defaults).shortcuts }
+        set {
+            self.objectWillChange.send()
+            DictationAutoSendPreferences(defaults: self.defaults).shortcuts = newValue
+            self.pruneAutoSendDictationShortcuts()
+        }
+    }
+
+    func autoSendEnabled(for shortcut: HotkeyShortcut?) -> Bool {
+        DictationAutoSendPreferences(defaults: self.defaults).isEnabled(for: shortcut)
+    }
+
+    func setAutoSendEnabled(_ enabled: Bool, for shortcut: HotkeyShortcut) {
+        var shortcuts = self.autoSendDictationShortcuts.filter { $0 != shortcut }
+        if enabled { shortcuts.append(shortcut) }
+        self.autoSendDictationShortcuts = shortcuts
+    }
+
+    private func pruneAutoSendDictationShortcuts() {
+        let configured = self.primaryDictationShortcuts + self.dictationPromptShortcutAssignments().map(\.shortcut) + [self.promptModeHotkeyShortcut]
+        DictationAutoSendPreferences(defaults: self.defaults).retain(configured)
+    }
+
     private static var defaultPrimaryDictationShortcut: HotkeyShortcut {
         HotkeyShortcut(keyCode: 49, modifierFlags: [.control, .option])
     }
@@ -1933,6 +1981,7 @@ final class SettingsStore: ObservableObject {
     private func storePrimaryDictationShortcuts(_ shortcuts: [HotkeyShortcut]) {
         if let data = try? JSONEncoder().encode(shortcuts) {
             self.defaults.set(data, forKey: Keys.primaryDictationShortcutsKey)
+            self.pruneAutoSendDictationShortcuts()
         }
     }
 
@@ -2015,7 +2064,7 @@ final class SettingsStore: ObservableObject {
         }
     }
 
-    /// Lets the bundled `fv-serve` command read saved meetings. Off until the user turns it on;
+    /// Lets the bundled `fluidvoice` command read saved meetings. Off until the user turns it on;
     /// the command reads this same key from the app's preferences.
     var fluidServeMeetingAccessEnabled: Bool {
         get { self.defaults.bool(forKey: FluidServeMeetings.accessDefaultsKey) }
@@ -2247,6 +2296,40 @@ final class SettingsStore: ObservableObject {
         set {
             objectWillChange.send()
             self.defaults.set(newValue, forKey: Keys.meetingAutoDetectBrowserEnabled)
+        }
+    }
+
+    /// Off until the user connects a calendar in meeting settings.
+    var meetingCalendarEnabled: Bool {
+        get { self.defaults.bool(forKey: Keys.meetingCalendarEnabled) }
+        set {
+            objectWillChange.send()
+            self.defaults.set(newValue, forKey: Keys.meetingCalendarEnabled)
+        }
+    }
+
+    var meetingCalendarPromptDismissed: Bool {
+        get { self.defaults.bool(forKey: Keys.meetingCalendarPromptDismissed) }
+        set {
+            objectWillChange.send()
+            self.defaults.set(newValue, forKey: Keys.meetingCalendarPromptDismissed)
+        }
+    }
+
+    var meetingCalendarDisabledIDs: Set<String> {
+        get { Set(self.defaults.stringArray(forKey: Keys.meetingCalendarDisabledIDs) ?? []) }
+        set {
+            objectWillChange.send()
+            self.defaults.set(newValue.sorted(), forKey: Keys.meetingCalendarDisabledIDs)
+        }
+    }
+
+    /// Calendar IDs the user ranked, most preferred first. Unranked calendars follow in default order.
+    var meetingCalendarOrder: [String] {
+        get { self.defaults.stringArray(forKey: Keys.meetingCalendarOrder) ?? [] }
+        set {
+            objectWillChange.send()
+            self.defaults.set(newValue, forKey: Keys.meetingCalendarOrder)
         }
     }
 
@@ -2934,6 +3017,14 @@ final class SettingsStore: ObservableObject {
         }
     }
 
+    var seasonalThemeEnabled: Bool {
+        get { self.defaults.object(forKey: Keys.seasonalThemeEnabled) as? Bool ?? true }
+        set {
+            objectWillChange.send()
+            self.defaults.set(newValue, forKey: Keys.seasonalThemeEnabled)
+        }
+    }
+
     var showUpdatePopups: Bool {
         get { self.defaults.object(forKey: Keys.showUpdatePopups) as? Bool ?? true }
         set {
@@ -3005,7 +3096,7 @@ final class SettingsStore: ObservableObject {
             return true // Never snoozed, show prompt
         }
 
-        return Date() >= snoozedUntil
+        return Date().timeIntervalSinceReferenceDate >= snoozedUntil.timeIntervalSinceReferenceDate
     }
 
     /// Snooze update prompts for 24 hours for the given version
@@ -3270,6 +3361,7 @@ final class SettingsStore: ObservableObject {
             objectWillChange.send()
             if let data = try? JSONEncoder().encode(newValue) {
                 self.defaults.set(data, forKey: Keys.promptModeHotkeyShortcut)
+                self.pruneAutoSendDictationShortcuts()
             }
         }
     }
@@ -3815,7 +3907,8 @@ final class SettingsStore: ObservableObject {
     }
 
     func makeBackupPayload() -> SettingsBackupPayload {
-        SettingsBackupPayload(
+        let fastModeIDs = self.cohereV2FastModeModelIDs
+        return SettingsBackupPayload(
             selectedProviderID: self.selectedProviderID,
             selectedModelByProvider: self.selectedModelByProvider,
             savedProviders: self.savedProviders,
@@ -3827,6 +3920,11 @@ final class SettingsStore: ObservableObject {
             selectedSpeechModel: self.selectedSpeechModel,
             selectedWhisperLanguageCode: Self.whisperLanguageBackupValue(for: self.selectedWhisperLanguageCode),
             selectedCohereLanguage: self.selectedCohereLanguage,
+            selectedCohereV2Language: self.selectedCohereV2Language,
+            cohereV2FastModeAutomatic: fastModeIDs == nil ? true : nil,
+            cohereV2FastModeModelIDs: fastModeIDs?.sorted(),
+            selectedIndicLanguage: self.selectedIndicLanguage,
+            selectedIndicScript: self.selectedIndicScript,
             selectedNemotronLanguage: self.selectedNemotronLanguage,
             selectedAppleSpeechLocaleIdentifier: self.selectedAppleSpeechLocaleIdentifier,
             meetingTranscriptionBackendID: self.meetingTranscriptionBackendID.rawValue,
@@ -3857,6 +3955,7 @@ final class SettingsStore: ObservableObject {
             showMainWindowAtLoginLaunch: self.showMainWindowAtLoginLaunch,
             accentColorOption: self.accentColorOption,
             customAccentColorHex: self.customAccentColorHex,
+            seasonalThemeEnabled: self.seasonalThemeEnabled,
             transcriptionStartSound: self.transcriptionStartSound,
             transcriptionSoundVolume: self.transcriptionSoundVolume,
             transcriptionSoundIndependentVolume: false,
@@ -3864,7 +3963,8 @@ final class SettingsStore: ObservableObject {
             showUpdatePopups: self.showUpdatePopups,
             betaReleasesEnabled: self.betaReleasesEnabled,
             enableDebugLogs: self.enableDebugLogs,
-            shareAnonymousAnalytics: self.shareDetailedAnalytics,
+            shareAnonymousAnalytics: self.shares(.detailed),
+            shareDailyUsage: self.shares(.daily),
             pressAndHoldMode: self.pressAndHoldMode,
             hotkeyMode: self.hotkeyMode,
             holdSpaceToMute: self.holdSpaceToMute,
@@ -3877,9 +3977,9 @@ final class SettingsStore: ObservableObject {
             copyTranscriptionToClipboard: self.copyTranscriptionToClipboard,
             textInsertionMode: self.textInsertionMode,
             spokenSendEnabled: self.spokenSendEnabled,
-            spokenSendImmediatelyEnabled: self.spokenSendImmediatelyEnabled,
             spokenSendPhrase: self.spokenSendPhrase,
             spokenSendKey: self.spokenSendKey,
+            spokenSendWait: self.spokenSendWait,
             preferredInputDeviceUID: self.preferredInputDeviceUID,
             microphonePriority: self.microphonePriority,
             suppressedMicrophoneUIDs: self.suppressedMicrophoneUIDs.sorted(),
@@ -3938,7 +4038,8 @@ final class SettingsStore: ObservableObject {
             meetingRecordingDefaults: self.meetingRecordingDefaults,
             privateAIIdleUnload: self.privateAIIdleUnload,
             dictationPromptConfigurations: self.dictationPromptConfigurations,
-            automaticDictionaryPromptDelay: self.automaticDictionaryPromptDelay
+            automaticDictionaryPromptDelay: self.automaticDictionaryPromptDelay,
+            autoSendDictationShortcuts: self.autoSendDictationShortcuts
         )
     }
 
@@ -3975,6 +4076,16 @@ final class SettingsStore: ObservableObject {
             self.selectedWhisperLanguageCode = Self.whisperLanguageCode(fromBackupValue: selectedWhisperLanguageCode)
         }
         self.selectedCohereLanguage = payload.selectedCohereLanguage
+        if let selectedCohereV2Language = payload.selectedCohereV2Language {
+            self.selectedCohereV2Language = selectedCohereV2Language
+        }
+        if let fastModeModelIDs = payload.cohereV2FastModeModelIDs {
+            self.cohereV2FastModeModelIDs = Set(fastModeModelIDs)
+        } else if payload.cohereV2FastModeAutomatic == true {
+            self.cohereV2FastModeModelIDs = nil
+        }
+        if let language = payload.selectedIndicLanguage { self.selectedIndicLanguage = language }
+        if let script = payload.selectedIndicScript { self.selectedIndicScript = script }
         if let selectedNemotronLanguage = payload.selectedNemotronLanguage {
             self.selectedNemotronLanguage = selectedNemotronLanguage
         }
@@ -4022,6 +4133,9 @@ final class SettingsStore: ObservableObject {
         self.showMainWindowAtLoginLaunch = payload.showMainWindowAtLoginLaunch ?? true
         self.accentColorOption = payload.accentColorOption
         self.customAccentColorHex = payload.customAccentColorHex
+        if let seasonalThemeEnabled = payload.seasonalThemeEnabled {
+            self.seasonalThemeEnabled = seasonalThemeEnabled
+        }
         self.transcriptionStartSound = payload.transcriptionStartSound
         self.transcriptionSoundVolume = payload.transcriptionSoundVolume
         self.autoUpdateCheckEnabled = payload.autoUpdateCheckEnabled
@@ -4030,7 +4144,9 @@ final class SettingsStore: ObservableObject {
         }
         self.betaReleasesEnabled = payload.betaReleasesEnabled
         self.enableDebugLogs = payload.enableDebugLogs
-        self.shareDetailedAnalytics = payload.shareAnonymousAnalytics
+        // An older backup must never silently reverse a local opt-out.
+        if !(payload.shareDailyUsage ?? payload.shareAnonymousAnalytics) { self.setSharing(false, for: .daily) }
+        if !payload.shareAnonymousAnalytics { self.setSharing(false, for: .detailed) }
         self.hotkeyMode = payload.hotkeyMode ?? (payload.pressAndHoldMode ? .hold : .toggle)
         self.holdSpaceToMute = payload.holdSpaceToMute ?? false
         self.enableStreamingPreview = payload.enableStreamingPreview
@@ -4052,14 +4168,14 @@ final class SettingsStore: ObservableObject {
         if let spokenSendEnabled = payload.spokenSendEnabled {
             self.spokenSendEnabled = spokenSendEnabled
         }
-        if let spokenSendImmediatelyEnabled = payload.spokenSendImmediatelyEnabled {
-            self.spokenSendImmediatelyEnabled = spokenSendImmediatelyEnabled
-        }
         if let spokenSendPhrase = payload.spokenSendPhrase {
             self.spokenSendPhrase = spokenSendPhrase
         }
         if let spokenSendKey = payload.spokenSendKey {
             self.spokenSendKey = spokenSendKey
+        }
+        if let spokenSendWait = payload.spokenSendWait {
+            self.spokenSendWait = spokenSendWait
         }
         self.preferredInputDeviceUID = payload.preferredInputDeviceUID
         self.suppressedMicrophoneUIDs = Set(payload.suppressedMicrophoneUIDs ?? [])
@@ -4189,6 +4305,7 @@ final class SettingsStore: ObservableObject {
         }
         self.purgeRetiredAppleIntelligenceState()
         self.makeEditModeIndependentIfNeeded()
+        if let shortcuts = payload.autoSendDictationShortcuts { self.autoSendDictationShortcuts = shortcuts }
     }
 
     // MARK: - Private Methods
@@ -4447,7 +4564,7 @@ final class SettingsStore: ObservableObject {
             let dedupeKey = "\(normalizedMode.rawValue)|\(normalizedBundleID)"
             if let existing = dedupe[dedupeKey] {
                 // Keep the most recently updated binding when duplicates exist.
-                if cleaned.updatedAt >= existing.updatedAt {
+                if cleaned.updatedAt.timeIntervalSinceReferenceDate >= existing.updatedAt.timeIntervalSinceReferenceDate {
                     dedupe[dedupeKey] = cleaned
                 }
                 didMutateBindings = true
@@ -4473,7 +4590,7 @@ final class SettingsStore: ObservableObject {
 
     private func normalizeDictationPromptConfigurationsIfNeeded() {
         let validKeys = Set(
-            ["__default__", "__privateAI__"] + self.dictationPromptProfiles
+            ["__off__", "__default__", "__privateAI__"] + self.dictationPromptProfiles
                 .filter { $0.mode.normalized == .dictate }
                 .map { "profile:\($0.id)" }
         )
@@ -5226,23 +5343,55 @@ final class SettingsStore: ObservableObject {
 
     /// A custom dictionary entry that maps multiple misheard/alternate spellings to a correct replacement.
     /// For example: ["fluid voice", "fluid boys"] -> "FluidVoice"
-    nonisolated struct CustomDictionaryEntry: Codable, Identifiable, Hashable, Sendable {
+    nonisolated struct CustomDictionaryEntry: Codable, Identifiable, Hashable {
         let id: UUID
-        /// Words/phrases to look for (case-insensitive matching)
+        /// Words/phrases to look for, preserving the capitalization the user entered.
         var triggers: [String]
         /// The correct replacement text
         var replacement: String
+        var caseSensitive: Bool
 
-        init(triggers: [String], replacement: String) {
-            self.id = UUID()
-            self.triggers = triggers.map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
-            self.replacement = replacement
+        init(triggers: [String], replacement: String, caseSensitive: Bool = false) {
+            self.init(id: UUID(), triggers: triggers, replacement: replacement, caseSensitive: caseSensitive)
         }
 
-        init(id: UUID, triggers: [String], replacement: String) {
+        init(id: UUID, triggers: [String], replacement: String, caseSensitive: Bool = false) {
             self.id = id
-            self.triggers = triggers.map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+            self.triggers = triggers.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             self.replacement = replacement
+            self.caseSensitive = caseSensitive
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case id, triggers, replacement, caseSensitive
+        }
+
+        init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            try self.init(
+                id: values.decode(UUID.self, forKey: .id),
+                triggers: values.decode([String].self, forKey: .triggers),
+                replacement: values.decode(String.self, forKey: .replacement),
+                caseSensitive: values.decodeIfPresent(Bool.self, forKey: .caseSensitive) ?? false
+            )
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var values = encoder.container(keyedBy: CodingKeys.self)
+            try values.encode(self.id, forKey: .id)
+            try values.encode(self.triggers, forKey: .triggers)
+            try values.encode(self.replacement, forKey: .replacement)
+            if self.caseSensitive { try values.encode(true, forKey: .caseSensitive) }
+        }
+
+        /// A broad rule conflicts with every case variant; exact rules conflict only with the same spelling.
+        static func triggersOverlap(_ lhs: String, caseSensitive lhsSensitive: Bool, _ rhs: String, caseSensitive rhsSensitive: Bool) -> Bool {
+            let exact = lhsSensitive && rhsSensitive
+            return self.triggerKey(lhs, caseSensitive: exact) == self.triggerKey(rhs, caseSensitive: exact)
+        }
+
+        static func triggerKey(_ trigger: String, caseSensitive: Bool) -> String {
+            caseSensitive ? trigger : trigger.folding(options: .caseInsensitive, locale: nil)
         }
 
         /// Trims padding around visible replacement text while preserving an intentional
@@ -5289,7 +5438,10 @@ final class SettingsStore: ObservableObject {
         case two = 2000
         case three = 3000
 
-        var id: Int { self.rawValue }
+        var id: Int {
+            self.rawValue
+        }
+
         var displayName: String {
             switch self {
             case .threeQuarters: "0.75 seconds"
@@ -5299,9 +5451,14 @@ final class SettingsStore: ObservableObject {
             }
         }
 
-        var inactivityNanoseconds: UInt64 { UInt64(self.rawValue) * 1_000_000 }
-        // Leaving the corrected word should never wait longer than inactivity.
-        var completionNanoseconds: UInt64 { min(self.inactivityNanoseconds, 1_000_000_000) }
+        var inactivityNanoseconds: UInt64 {
+            UInt64(self.rawValue) * 1_000_000
+        }
+
+        /// Leaving the corrected word should never wait longer than inactivity.
+        var completionNanoseconds: UInt64 {
+            min(self.inactivityNanoseconds, 1_000_000_000)
+        }
     }
 
     var automaticDictionaryPromptDelay: AutomaticDictionaryPromptDelay {
@@ -5355,6 +5512,9 @@ final class SettingsStore: ObservableObject {
             objectWillChange.send()
             if let encoded = try? JSONEncoder().encode(newValue) {
                 self.defaults.set(encoded, forKey: Keys.customDictionaryEntries)
+                // Replacements run after recognition and never change the speech model's boost terms.
+                ASRService.invalidateDictionaryCache()
+                NotificationCenter.default.post(name: .dictionaryReplacementsDidChange, object: nil)
             }
         }
     }
@@ -5378,6 +5538,9 @@ final class SettingsStore: ObservableObject {
         case parakeetRealtime = "parakeet-realtime"
         case qwen3Asr = "qwen3-asr"
         case cohereTranscribeSixBit = "cohere-transcribe-6bit"
+        case cohereV2 = "cohere-v2"
+        case cohereV2Nano = "cohere-v2-nano"
+        case indic = "indic-transcribe-flex"
         case nemotronOffline = "nemotron-3.5-offline"
         case nemotronStreaming = "nemotron-3.5-streaming"
         case nemotronStreaming320 = "nemotron-3.5-streaming-320"
@@ -5400,12 +5563,25 @@ final class SettingsStore: ObservableObject {
 
         case qwen3Asr17B = "qwen3-asr-1.7b"
 
+        var canRemoveDownloadedFiles: Bool {
+            !self.usesAppleLogo && self != .qwen3Asr
+        }
+
         var parakeetDescriptor: ParakeetSpeechModelCatalog.Descriptor? {
             ParakeetSpeechModelCatalog.descriptor(forModelID: self.rawValue)
         }
 
+        var cohereV2Descriptor: CohereV2SpeechModelCatalog.Descriptor? {
+            CohereV2SpeechModelCatalog.descriptor(forModelID: self.rawValue)
+        }
+
+        var isCohereV2Model: Bool {
+            self.cohereV2Descriptor != nil
+        }
+
         /// Relative product ratings for display and sorting, not benchmark accuracy.
         var hasPerformanceRatings: Bool {
+            if self == .indic { return false }
             guard let descriptor = self.parakeetDescriptor else { return true }
             return descriptor.performanceRatings != nil
         }
@@ -5422,6 +5598,8 @@ final class SettingsStore: ObservableObject {
             case .parakeetRealtime: return "Parakeet Flash (Beta)"
             case .qwen3Asr: return "Qwen3 ASR (Beta)"
             case .cohereTranscribeSixBit: return "Cohere Transcribe"
+            case .cohereV2, .cohereV2Nano: return self.cohereV2Descriptor?.displayName ?? self.rawValue
+            case .indic: return "Indic"
             case .nemotronOffline: return "Nemotron 3.5 Multilingual"
             case .nemotronStreaming: return "Nemotron Speech 3.5 - Ultra Fast Low Latency"
             case .nemotronStreaming320: return "Nemotron Speech 3.5 - Ultra Fast Low Latency"
@@ -5443,6 +5621,8 @@ final class SettingsStore: ObservableObject {
             case .parakeetRealtime: return "English Only (Live Streaming)"
             case .qwen3Asr, .qwen3Asr17B: return "30 Languages"
             case .cohereTranscribeSixBit: return "14 Languages (Select Manually)"
+            case .cohereV2, .cohereV2Nano: return self.cohereV2Descriptor?.languageSupport ?? "14 Languages (Auto Detect)"
+            case .indic: return "\(IndicLanguage.allCases.count) Indian languages"
             case .nemotronOffline, .nemotronStreaming, .nemotronStreaming320: return "Around 40 Languages"
             case .appleSpeech: return "System Languages"
             case .appleSpeechAnalyzer: return "EN, ES, FR, DE, IT, JA, KO, PT, ZH"
@@ -5457,6 +5637,8 @@ final class SettingsStore: ObservableObject {
             case .parakeetRealtime: return "~428.4 MiB"
             case .qwen3Asr: return "~2.0 GiB"
             case .cohereTranscribeSixBit: return "~1.54 GiB"
+            case .cohereV2, .cohereV2Nano: return self.cohereV2Descriptor?.downloadSize ?? ""
+            case .indic: return "~599.4 MiB"
             case .nemotronOffline: return "~530.8 MiB"
             case .nemotronStreaming: return "~668.2 MiB"
             case .nemotronStreaming320: return "~668.2 MiB"
@@ -5478,6 +5660,8 @@ final class SettingsStore: ObservableObject {
             case .parakeetRealtime: return 449_190_189
             case .qwen3Asr: return 2000 * 1024 * 1024
             case .cohereTranscribeSixBit: return 1_650_748_785
+            case .cohereV2, .cohereV2Nano: return self.cohereV2Descriptor?.expectedDownloadBytes ?? 0
+            case .indic: return IndicArchive.shared.expectedDownloadBytes
             case .nemotronOffline: return 556_552_620
             case .nemotronStreaming, .nemotronStreaming320: return 700_685_415
             case .whisperTiny: return 45_981_088
@@ -5493,14 +5677,16 @@ final class SettingsStore: ObservableObject {
 
         var requiresAppleSilicon: Bool {
             switch self {
-            case .parakeetTDT, .parakeetTDTv2, .fluidParakeetMini, .fluidParakeetPico, .fluidParakeetPro, .parakeetRealtime, .qwen3Asr, .qwen3Asr17B, .cohereTranscribeSixBit, .nemotronOffline, .nemotronStreaming, .nemotronStreaming320: return true
+            case .parakeetTDT, .parakeetTDTv2, .fluidParakeetMini, .fluidParakeetPico, .fluidParakeetPro, .parakeetRealtime, .qwen3Asr, .qwen3Asr17B, .cohereTranscribeSixBit,
+                 .cohereV2, .cohereV2Nano, .indic, .nemotronOffline, .nemotronStreaming, .nemotronStreaming320: return true
             default: return false
             }
         }
 
         var isWhisperModel: Bool {
             switch self {
-            case .parakeetTDT, .parakeetTDTv2, .fluidParakeetMini, .fluidParakeetPico, .fluidParakeetPro, .parakeetRealtime, .qwen3Asr, .qwen3Asr17B, .cohereTranscribeSixBit, .nemotronOffline, .nemotronStreaming, .nemotronStreaming320, .appleSpeech,
+            case .parakeetTDT, .parakeetTDTv2, .fluidParakeetMini, .fluidParakeetPico, .fluidParakeetPro, .parakeetRealtime, .qwen3Asr, .qwen3Asr17B, .cohereTranscribeSixBit,
+                 .cohereV2, .cohereV2Nano, .indic, .nemotronOffline, .nemotronStreaming, .nemotronStreaming320, .appleSpeech,
                  .appleSpeechAnalyzer: return false
             default: return true
             }
@@ -5567,7 +5753,7 @@ final class SettingsStore: ObservableObject {
         /// Requires macOS 15 or later.
         var requiresMacOS15: Bool {
             switch self {
-            case .fluidParakeetMini, .fluidParakeetPico, .fluidParakeetPro, .qwen3Asr, .cohereTranscribeSixBit: return true
+            case .indic, .fluidParakeetMini, .fluidParakeetPico, .fluidParakeetPro, .qwen3Asr, .cohereTranscribeSixBit, .cohereV2, .cohereV2Nano: return true
             default: return false
             }
         }
@@ -5621,6 +5807,8 @@ final class SettingsStore: ObservableObject {
             case .parakeetRealtime: return "Flash Dictation"
             case .qwen3Asr: return "Qwen3 - Multilingual"
             case .cohereTranscribeSixBit: return "Cohere - High Accuracy"
+            case .cohereV2, .cohereV2Nano: return self.cohereV2Descriptor?.humanReadableName ?? self.rawValue
+            case .indic: return "Indic"
             case .nemotronOffline: return "Nemotron 3.5 Multilingual"
             case .nemotronStreaming: return "Nemotron Speech 3.5 - Ultra Fast Low Latency"
             case .nemotronStreaming320: return "Nemotron Speech 3.5 - Ultra Fast Low Latency"
@@ -5647,6 +5835,9 @@ final class SettingsStore: ObservableObject {
                 return "Qwen3 multilingual ASR via FluidAudio. Higher quality, heavier memory footprint."
             case .cohereTranscribeSixBit:
                 return "High-accuracy multilingual transcription. Select the language manually before dictation for best results."
+            case .cohereV2, .cohereV2Nano:
+                return self.cohereV2Descriptor?.cardDescription ?? ""
+            case .indic: return "Built with Indic-Transcribe from Bodhan AI / AI4Bharat."
             case .nemotronOffline:
                 return "Slower but more accurate NVIDIA Nemotron 3.5 transcription. Supports 40 language-locales with auto or manual language selection."
             case .nemotronStreaming:
@@ -5683,7 +5874,9 @@ final class SettingsStore: ObservableObject {
                 return 8.0
             case .cohereTranscribeSixBit:
                 return 8.0
-            case .nemotronOffline, .nemotronStreaming, .nemotronStreaming320:
+            case .cohereV2, .cohereV2Nano:
+                return self.cohereV2Descriptor?.requiredMemoryGB ?? 8.0
+            case .indic, .nemotronOffline, .nemotronStreaming, .nemotronStreaming320:
                 return 8.0
             case .appleSpeech, .appleSpeechAnalyzer:
                 return 2.0 // Built-in, minimal overhead
@@ -5727,6 +5920,8 @@ final class SettingsStore: ObservableObject {
             case .parakeetRealtime: return 5
             case .qwen3Asr: return 3
             case .cohereTranscribeSixBit: return 3
+            case .cohereV2, .cohereV2Nano: return self.cohereV2Descriptor?.speedRating ?? 4
+            case .indic: return 0
             case .nemotronOffline: return 3
             case .nemotronStreaming, .nemotronStreaming320: return 4
             case .appleSpeech: return 4
@@ -5748,6 +5943,8 @@ final class SettingsStore: ObservableObject {
             case .parakeetRealtime: return 4
             case .qwen3Asr: return 4
             case .cohereTranscribeSixBit: return 5
+            case .cohereV2, .cohereV2Nano: return self.cohereV2Descriptor?.accuracyRating ?? 5
+            case .indic: return 0
             case .nemotronOffline: return 5
             case .nemotronStreaming, .nemotronStreaming320: return 4
             case .appleSpeech: return 4
@@ -5769,6 +5966,8 @@ final class SettingsStore: ObservableObject {
             case .parakeetRealtime: return 1.0
             case .qwen3Asr: return 0.45
             case .cohereTranscribeSixBit: return 0.85
+            case .cohereV2, .cohereV2Nano: return self.cohereV2Descriptor?.speedPercent ?? 0.88
+            case .indic: return 0
             case .nemotronOffline: return 0.85
             case .nemotronStreaming, .nemotronStreaming320: return 1.0
             case .appleSpeech: return 0.60
@@ -5790,6 +5989,8 @@ final class SettingsStore: ObservableObject {
             case .parakeetRealtime: return 0.75
             case .qwen3Asr: return 0.90
             case .cohereTranscribeSixBit: return 0.98
+            case .cohereV2, .cohereV2Nano: return self.cohereV2Descriptor?.accuracyPercent ?? 1.00
+            case .indic: return 0
             case .nemotronOffline: return 0.90
             case .nemotronStreaming, .nemotronStreaming320: return 0.85
             case .appleSpeech: return 0.60
@@ -5804,26 +6005,26 @@ final class SettingsStore: ObservableObject {
             }
         }
 
+        /// The newest speech model. Every screen that marks a model "New" reads this.
+        var isNew: Bool {
+            self == .fluidParakeetPro || self.isCohereV2Model
+        }
+
         /// Optional badge text for the card (e.g., "FluidVoice Pick")
         var badgeText: String? {
             switch self {
-            case .parakeetTDT: return "FluidVoice Pick"
-            case .parakeetTDTv2: return "FluidVoice Pick"
-            case .fluidParakeetMini, .fluidParakeetPico, .fluidParakeetPro: return "New"
-            case .parakeetRealtime: return "Beta"
-            case .qwen3Asr: return "Beta"
-            case .qwen3Asr17B: return nil
-            case .cohereTranscribeSixBit: return "New"
-            case .nemotronOffline, .nemotronStreaming, .nemotronStreaming320: return "New + Beta"
-            case .appleSpeechAnalyzer: return "New"
-            default: return nil
+            case .parakeetTDT, .parakeetTDTv2: return "FluidVoice Pick"
+            case .parakeetRealtime, .qwen3Asr: return "Beta"
+            case .nemotronOffline, .nemotronStreaming, .nemotronStreaming320: return "Beta"
+            default: return self.isNew ? "New" : nil
             }
         }
 
         /// Optimization level for Apple Silicon (for display)
         var appleSiliconOptimized: Bool {
             switch self {
-            case .parakeetTDT, .parakeetTDTv2, .fluidParakeetMini, .fluidParakeetPico, .fluidParakeetPro, .parakeetRealtime, .qwen3Asr, .cohereTranscribeSixBit, .nemotronOffline, .nemotronStreaming, .nemotronStreaming320, .appleSpeechAnalyzer:
+            case .parakeetTDT, .parakeetTDTv2, .fluidParakeetMini, .fluidParakeetPico, .fluidParakeetPro, .parakeetRealtime, .qwen3Asr, .cohereTranscribeSixBit,
+                 .cohereV2, .cohereV2Nano, .indic, .nemotronOffline, .nemotronStreaming, .nemotronStreaming320, .appleSpeechAnalyzer:
                 return true
             default:
                 return false
@@ -5862,8 +6063,10 @@ final class SettingsStore: ObservableObject {
                 return 0.2
             case .nemotronStreaming, .nemotronStreaming320:
                 return 0.32
-            case .cohereTranscribeSixBit:
+            case .cohereTranscribeSixBit, .indic:
                 return 1.0
+            case .cohereV2, .cohereV2Nano:
+                return self.cohereV2Descriptor?.streamingPreviewIntervalSeconds ?? 1.0
             default:
                 return 0.6
             }
@@ -5879,6 +6082,8 @@ final class SettingsStore: ObservableObject {
                 return 0.64
             case .cohereTranscribeSixBit:
                 return 1.5
+            case .cohereV2, .cohereV2Nano:
+                return self.cohereV2Descriptor?.minimumStreamingPreviewSeconds ?? 1.0
             default:
                 return 1.0
             }
@@ -5886,6 +6091,7 @@ final class SettingsStore: ObservableObject {
 
         /// Provider category for tab grouping
         enum Provider: String, CaseIterable {
+            case bodhan = "Bodhan AI"
             case nvidia = "NVIDIA"
             case apple = "Apple"
             case openai = "OpenAI"
@@ -5896,13 +6102,14 @@ final class SettingsStore: ObservableObject {
         /// Which provider this model belongs to
         var provider: Provider {
             switch self {
+            case .indic: return .bodhan
             case .parakeetTDT, .parakeetTDTv2, .fluidParakeetMini, .fluidParakeetPico, .fluidParakeetPro, .parakeetRealtime, .nemotronOffline, .nemotronStreaming, .nemotronStreaming320:
                 return .nvidia
             case .appleSpeech, .appleSpeechAnalyzer:
                 return .apple
             case .qwen3Asr, .qwen3Asr17B:
                 return .qwen
-            case .cohereTranscribeSixBit:
+            case .cohereTranscribeSixBit, .cohereV2, .cohereV2Nano:
                 return .cohere
             case .whisperTiny, .whisperBase, .whisperSmall, .whisperMedium, .whisperLargeTurbo, .whisperLarge:
                 return .openai
@@ -5949,6 +6156,14 @@ final class SettingsStore: ObservableObject {
                     return false
                 }
                 return spec.validatesInstalledArtifacts(at: directory)
+            case .cohereV2, .cohereV2Nano:
+                guard let descriptor = self.cohereV2Descriptor,
+                      let root = CohereV2SpeechModelCatalog.defaultModelsDirectory()
+                else {
+                    return false
+                }
+                return descriptor.isInstalled(in: root, fastMode: SettingsStore.shared.cohereV2FastModePreference(for: self) != false && CohereV2SpeechModelCatalog.fastModeIsSupported)
+            case .indic: return IndicArchive.shared.isInstalled(in: CohereV2SpeechModelCatalog.defaultModelsDirectory())
             case .nemotronOffline, .nemotronStreaming, .nemotronStreaming320:
                 let hint: String
                 switch self {
@@ -6010,11 +6225,12 @@ final class SettingsStore: ObservableObject {
             switch self {
             case .fluidParakeetMini, .fluidParakeetPico, .fluidParakeetPro:
                 return "FluidVoice"
+            case .indic: return "Bodhan AI"
             case .parakeetTDT, .parakeetTDTv2, .parakeetRealtime, .nemotronOffline, .nemotronStreaming, .nemotronStreaming320:
                 return "NVIDIA"
             case .qwen3Asr, .qwen3Asr17B:
                 return "Qwen"
-            case .cohereTranscribeSixBit:
+            case .cohereTranscribeSixBit, .cohereV2, .cohereV2Nano:
                 return "Cohere"
             case .appleSpeech, .appleSpeechAnalyzer:
                 return "Apple"
@@ -6036,11 +6252,12 @@ final class SettingsStore: ObservableObject {
             switch self {
             case .fluidParakeetMini, .fluidParakeetPico, .fluidParakeetPro:
                 return "#1A75FF" // FluidBrandColors.blue
+            case .indic: return "#808080"
             case .parakeetTDT, .parakeetTDTv2, .parakeetRealtime, .nemotronOffline, .nemotronStreaming, .nemotronStreaming320:
                 return "#76B900"
             case .qwen3Asr, .qwen3Asr17B:
                 return "#E67E22"
-            case .cohereTranscribeSixBit:
+            case .cohereTranscribeSixBit, .cohereV2, .cohereV2Nano:
                 return "#FA6B3C"
             case .appleSpeech, .appleSpeechAnalyzer:
                 return "#A2AAAD" // Apple Gray
@@ -6140,7 +6357,6 @@ private extension SettingsStore {
         static let savedProviders = "SavedProviders"
         static let verifiedProviderFingerprints = "VerifiedProviderFingerprints"
         static let verifiedPrivateAIModelFingerprints = "VerifiedPrivateAIModelFingerprints"
-        static let shareAnonymousAnalytics = "ShareAnonymousAnalytics"
         static let privateAIInterestCaptured = "PrivateAIProviderInterestCaptured"
         static let hotkeyShortcutKey = "HotkeyShortcutKey"
         static let primaryDictationShortcutsKey = "PrimaryDictationShortcuts"
@@ -6156,6 +6372,10 @@ private extension SettingsStore {
         static let fluidMeetEnabled = "FluidMeetEnabled"
         static let meetingAutoDetectEnabled = "MeetingAutoDetectEnabled"
         static let meetingAutoDetectBrowserEnabled = "MeetingAutoDetectBrowserEnabled"
+        static let meetingCalendarEnabled = "MeetingCalendarEnabled"
+        static let meetingCalendarDisabledIDs = "MeetingCalendarDisabledIDs"
+        static let meetingCalendarPromptDismissed = "MeetingCalendarPromptDismissed"
+        static let meetingCalendarOrder = "MeetingCalendarOrder"
         static let microphoneSelectionMode = "MicrophoneSelectionMode"
         // Keep the original persisted key so existing installs migrate in place.
         static let microphoneSelectionMigrationVersion = "AppOnlyMicrophoneSelectionMigrationVersion"
@@ -6166,6 +6386,7 @@ private extension SettingsStore {
         static let showInDock = "ShowInDock"
         static let accentColorOption = "AccentColorOption"
         static let customAccentColorHex = "CustomAccentColorHex"
+        static let seasonalThemeEnabled = "SeasonalThemeEnabled"
         static let themePreference = "ThemePreference"
         static let enableTranscriptionSounds = "EnableTranscriptionSounds"
         static let transcriptionStartSound = "TranscriptionStartSound"
@@ -6182,9 +6403,9 @@ private extension SettingsStore {
         static let copyTranscriptionToClipboard = "CopyTranscriptionToClipboard"
         static let textInsertionMode = "TextInsertionMode"
         static let spokenSendEnabled = "SpokenSendEnabled"
-        static let spokenSendImmediatelyEnabled = "SpokenSendImmediatelyEnabled"
         static let spokenSendPhrase = "SpokenSendPhrase"
         static let spokenSendKey = "SpokenSendKey"
+        static let spokenSendWait = "SpokenSendWait"
         static let reliablePasteMigrationV1 = "TextInsertionModeMigratedToReliablePasteV1"
         static let autoUpdateCheckEnabled = UpdateKeys.autoUpdateCheckEnabled
         static let showUpdatePopups = UpdateKeys.showUpdatePopups
@@ -6279,6 +6500,10 @@ private extension SettingsStore {
         static let selectedSpeechModel = "SelectedSpeechModel"
         static let selectedWhisperLanguageCode = "SelectedWhisperLanguageCode"
         static let selectedCohereLanguage = "SelectedCohereLanguage"
+        static let selectedCohereV2Language = "SelectedCohereV2Language"
+        static let cohereV2FastModeModelIDs = "CohereV2FastModeModelIDs"
+        static let selectedIndicLanguage = "SelectedIndicLanguage"
+        static let selectedIndicScript = "SelectedIndicScript"
         static let selectedNemotronLanguage = "SelectedNemotronLanguage"
         static let selectedAppleSpeechLocaleIdentifier = "SelectedAppleSpeechLocaleIdentifier"
         static let externalCoreMLArtifactsDirectories = "ExternalCoreMLArtifactsDirectories"
@@ -6357,19 +6582,44 @@ extension SettingsStore {
         }
     }
 
+    /// How long Spoken Send waits after the phrase before it stops and sends.
+    enum SpokenSendWait: String, CaseIterable, Identifiable, Codable {
+        case short
+        case normal
+        case long
+
+        var id: String {
+            self.rawValue
+        }
+
+        var seconds: TimeInterval {
+            switch self {
+            case .short:
+                return 0.5
+            case .normal:
+                return 1.5
+            case .long:
+                return 3
+            }
+        }
+
+        var displayName: String {
+            switch self {
+            case .short:
+                return "0.5 seconds"
+            case .normal:
+                return "1.5 seconds"
+            case .long:
+                return "3 seconds"
+            }
+        }
+    }
+
     var spokenSendEnabled: Bool {
         get { self.defaults.object(forKey: Keys.spokenSendEnabled) as? Bool ?? false }
         set {
             objectWillChange.send()
             self.defaults.set(newValue, forKey: Keys.spokenSendEnabled)
-        }
-    }
-
-    var spokenSendImmediatelyEnabled: Bool {
-        get { self.defaults.object(forKey: Keys.spokenSendImmediatelyEnabled) as? Bool ?? true }
-        set {
-            objectWillChange.send()
-            self.defaults.set(newValue, forKey: Keys.spokenSendImmediatelyEnabled)
         }
     }
 
@@ -6393,6 +6643,21 @@ extension SettingsStore {
         set {
             objectWillChange.send()
             self.defaults.set(newValue.rawValue, forKey: Keys.spokenSendKey)
+        }
+    }
+
+    var spokenSendWait: SpokenSendWait {
+        get {
+            guard let raw = self.defaults.string(forKey: Keys.spokenSendWait),
+                  let wait = SpokenSendWait(rawValue: raw)
+            else {
+                return .normal
+            }
+            return wait
+        }
+        set {
+            objectWillChange.send()
+            self.defaults.set(newValue.rawValue, forKey: Keys.spokenSendWait)
         }
     }
 
@@ -6504,11 +6769,12 @@ extension SettingsStore.SpeechModel {
             return "BG, HR, CS, DA, NL, EN, ET, FI, FR, DE, EL, HU, IT, LV, LT, MT, PL, PT, RO, SK, SL, ES, SV, RU, UK"
         case .parakeetRealtime:
             return "EN"
-        case .cohereTranscribeSixBit:
+        case .cohereTranscribeSixBit, .cohereV2, .cohereV2Nano:
             return "AR, DE, EL, EN, ES, FR, IT, JA, KO, NL, PL, PT, VI, ZH"
         case .qwen3Asr, .qwen3Asr17B:
             // https://huggingface.co/Qwen/Qwen3-ASR-1.7B#released-models-description-and-download
             return "ZH, EN, YUE, AR, DE, FR, ES, PT, ID, IT, KO, RU, TH, VI, JA, TR, HI, MS, NL, SV, DA, FI, PL, CS, FIL, FA, EL, HU, MK, RO"
+        case .indic: return IndicLanguage.allCases.map { $0.rawValue.uppercased() }.joined(separator: ", ")
         case .nemotronOffline, .nemotronStreaming, .nemotronStreaming320:
             return "40 language-locales"
         case .appleSpeechAnalyzer:
@@ -6524,12 +6790,13 @@ extension SettingsStore.SpeechModel {
             return """
             Bulgarian, Croatian, Czech, Danish, Dutch, English, Estonian, Finnish, French, German, Greek, Hungarian, Italian, Latvian, Lithuanian, Maltese, Polish, Portuguese, Romanian, Slovak, Slovenian, Spanish, Swedish, Russian, and Ukrainian
             """
-        case .cohereTranscribeSixBit:
+        case .cohereTranscribeSixBit, .cohereV2, .cohereV2Nano:
             return "Arabic, German, Greek, English, Spanish, French, Italian, Japanese, Korean, Dutch, Polish, Portuguese, Vietnamese, and Mandarin Chinese"
         case .qwen3Asr, .qwen3Asr17B:
             return "Chinese, English, Cantonese, Arabic, German, French, Spanish, Portuguese, Indonesian, Italian, Korean, Russian, Thai, " +
                 "Vietnamese, Japanese, Turkish, Hindi, Malay, Dutch, Swedish, Danish, Finnish, Polish, Czech, Filipino, Persian, Greek, " +
                 "Hungarian, Macedonian, and Romanian"
+        case .indic: return IndicLanguage.allCases.map { VoiceEngineLanguageCatalog.displayName(forLanguageID: $0.rawValue) }.joined(separator: ", ")
         case .nemotronOffline, .nemotronStreaming, .nemotronStreaming320:
             return "Spanish, Italian, Portuguese, Hindi, Korean, English, German, French, Russian, Turkish, Vietnamese, Dutch, Japanese, Arabic, " +
                 "Ukrainian; Polish, Norwegian Bokmal, Finnish, Mandarin, Czech, Bulgarian, Slovak, Swedish, Croatian, Romanian, Estonian, " +
@@ -6669,6 +6936,57 @@ extension SettingsStore {
         }
     }
 
+    var selectedCohereV2Language: CohereV2Language {
+        get {
+            if let rawValue = self.defaults.string(forKey: Keys.selectedCohereV2Language),
+               let language = CohereV2Language(rawValue: rawValue)
+            {
+                return language
+            }
+            return .auto
+        }
+        set {
+            objectWillChange.send()
+            self.defaults.set(newValue.rawValue, forKey: Keys.selectedCohereV2Language)
+        }
+    }
+
+    // No saved list means automatic. An explicitly empty list keeps Fast mode off.
+    // swiftlint:disable:next discouraged_optional_collection
+    var cohereV2FastModeModelIDs: Set<String>? {
+        get { self.defaults.stringArray(forKey: Keys.cohereV2FastModeModelIDs).map { Set($0) } }
+        set {
+            objectWillChange.send()
+            self.defaults.set(newValue?.sorted(), forKey: Keys.cohereV2FastModeModelIDs)
+        }
+    }
+
+    func cohereV2FastModePreference(for model: SpeechModel) -> Bool? {
+        self.cohereV2FastModeModelIDs?.contains(model.rawValue)
+    }
+
+    func setCohereV2FastMode(_ isOn: Bool, for model: SpeechModel, defaultIDs: @autoclosure () -> Set<String>) {
+        var ids = self.cohereV2FastModeModelIDs ?? defaultIDs()
+        if isOn { ids.insert(model.rawValue) } else { ids.remove(model.rawValue) }
+        self.cohereV2FastModeModelIDs = ids
+    }
+
+    var selectedIndicLanguage: IndicLanguage {
+        get { self.defaults.string(forKey: Keys.selectedIndicLanguage).flatMap(IndicLanguage.init(rawValue:)) ?? .hindi }
+        set {
+            objectWillChange.send()
+            self.defaults.set(newValue.rawValue, forKey: Keys.selectedIndicLanguage)
+        }
+    }
+
+    var selectedIndicScript: IndicScript {
+        get { self.defaults.string(forKey: Keys.selectedIndicScript).flatMap(IndicScript.init(rawValue:)) ?? .native }
+        set {
+            objectWillChange.send()
+            self.defaults.set(newValue.rawValue, forKey: Keys.selectedIndicScript)
+        }
+    }
+
     var selectedNemotronLanguage: NemotronLanguage {
         get {
             if let rawValue = self.defaults.string(forKey: Keys.selectedNemotronLanguage),
@@ -6752,6 +7070,7 @@ extension SettingsStore {
 }
 
 extension Notification.Name {
+    static let dictionaryReplacementsDidChange = Notification.Name("DictionaryReplacementsDidChange")
     static let fluidMeetEnabledChanged = Notification.Name("FluidMeetEnabledChanged")
     static let meetingRecordingShortcutChanged = Notification.Name("MeetingRecordingShortcutChanged")
 }

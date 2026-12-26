@@ -9,7 +9,7 @@ enum MenuBarNavigationDestination: String {
     case meetingTranscription
     case preferences
     case cleanupStyles
-    case aiSettings
+    case editModeSettings
 }
 
 @MainActor
@@ -289,13 +289,13 @@ final class MenuBarManager: NSObject, ObservableObject, NSMenuDelegate {
         case .recording, .recordingDegraded:
             self.meetingMenuPresentation = MeetingMenuPresentation(
                 activity: .recording,
-                sourceName: activeSession?.capturedApplication?.displayName ?? "In-room meeting",
+                sourceName: activeSession?.captureSourceName,
                 startedAt: activeSession?.startedAt
             )
         case .stopping:
             self.meetingMenuPresentation = MeetingMenuPresentation(
                 activity: .stopping,
-                sourceName: activeSession?.capturedApplication?.displayName ?? "In-room meeting",
+                sourceName: activeSession?.captureSourceName,
                 startedAt: activeSession?.startedAt
             )
         case .processing:
@@ -732,7 +732,7 @@ final class MenuBarManager: NSObject, ObservableObject, NSMenuDelegate {
         let windowHideReturnedAt = ProcessInfo.processInfo.systemUptime
         // The status item refresh is a WindowServer fence; keep it out of the
         // transaction that removes the overlay.
-        CATransaction.setCompletionBlock { [weak self] in
+        CATransaction.appendCompletionBlock { [weak self] in
             MainActor.assumeIsolated {
                 let refreshStartedAt = ProcessInfo.processInfo.systemUptime
                 self?.flushDeferredStoppedRecordingState()
@@ -1174,8 +1174,9 @@ final class MenuBarManager: NSObject, ObservableObject, NSMenuDelegate {
             self.openMeetingTranscriptionMenuItem?.title = "Open FluidMeet"
         case .recording:
             let source = self.meetingMenuPresentation.sourceName ?? "Meeting"
-            let elapsed = self.meetingMenuPresentation.startedAt.map { Self.elapsedText(now.timeIntervalSince($0)) } ?? "0:00"
-            self.meetingStatusMenuItem?.title = "Recording \(source) · \(elapsed)"
+            let elapsed = self.meetingMenuPresentation.startedAt.map { MeetingRecordingCanvas.durationText(now.timeIntervalSince($0)) } ?? "0:00"
+            let status = self.meetingCoordinator?.isPaused == true ? "Paused" : "Recording"
+            self.meetingStatusMenuItem?.title = "\(status) \(source) · \(elapsed)"
             self.openMeetingTranscriptionMenuItem?.title = "Open FluidMeet"
         case .stopping:
             self.meetingStatusMenuItem?.title = "Finalizing meeting audio…"
@@ -1199,17 +1200,6 @@ final class MenuBarManager: NSObject, ObservableObject, NSMenuDelegate {
         } else {
             self.meetingStatusMenuItem?.toolTip = nil
         }
-    }
-
-    private static func elapsedText(_ duration: TimeInterval) -> String {
-        let total = max(0, Int(duration.rounded(.down)))
-        let hours = total / 3600
-        let minutes = (total % 3600) / 60
-        let seconds = total % 60
-        if hours > 0 {
-            return String(format: "%d:%02d:%02d", hours, minutes, seconds)
-        }
-        return String(format: "%d:%02d", minutes, seconds)
     }
 
     func menuWillOpen(_ menu: NSMenu) {
@@ -1566,8 +1556,8 @@ final class MenuBarManager: NSObject, ObservableObject, NSMenuDelegate {
         self.stopMeetingRecordingHandler?()
     }
 
-    func openAISettings() {
-        self.openNavigationDestination(.aiSettings)
+    func openEditModeSettings() {
+        self.openNavigationDestination(.editModeSettings)
     }
 
     func openCleanupStyles() {

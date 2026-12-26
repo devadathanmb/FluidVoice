@@ -1,5 +1,7 @@
+import AppKit
 import Combine
 import SwiftUI
+import UniformTypeIdentifiers
 
 enum CommandModeRecordingOwnershipPolicy {
     static func ownsRecording(after outcome: AudioCaptureStartOutcome, isRunning: Bool) -> Bool {
@@ -22,6 +24,7 @@ struct CommandModeView: View {
     @ObservedObject private var settings = SettingsStore.shared
     @ObservedObject private var chatStore = ChatHistoryStore.shared
     @Environment(\.theme) private var theme
+    @Environment(\.fluidPagePrewarmState) private var prewarmState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var onClose: (() -> Void)?
 
@@ -42,14 +45,37 @@ struct CommandModeView: View {
     @State private var followsLatestMessage = true
     @State private var isUserScrolling = false
     @State private var isThinkingExpanded = false
+    @State private var attachments: [String: CommandImageAttachment] = [:]
+    @State private var attachmentError: String?
+    @State private var isDropTargeted = false
     @FocusState private var composerFocused: Bool
 
-    private var asr: ASRService { self.appServices.asr }
+    private var asr: ASRService {
+        self.appServices.asr
+    }
+
     private var inputText: Binding<String> {
         Binding(
             get: { self.drafts.text(for: self.service.currentChatID) },
             set: { self.drafts.set($0, for: self.service.currentChatID) }
         )
+    }
+
+    private var attachment: CommandImageAttachment? {
+        self.service.currentChatID.flatMap { self.attachments[$0] }
+    }
+
+    private var selectedModelDoesAcceptImages: Bool? {
+        self.modelOptions.first { $0.providerID == self.selectedModelProviderID && $0.modelID == self.selectedModelID }?.doesAcceptImages
+    }
+
+    private var attachmentBlockingReason: String? {
+        if self.selectedModelDoesAcceptImages == false { return "The selected model can't view images" }
+        return self.sessionBlockingReason
+    }
+
+    private var isPrewarming: Bool {
+        self.prewarmState?.isPrewarming == true
     }
 
     var body: some View {
@@ -104,12 +130,13 @@ struct CommandModeView: View {
             }
             .onChange(of: isWide) { _, _ in self.compactHistoryPresented = false }
         }
-        .background(self.theme.palette.windowBackground)
+        .fluidCanvas()
         .clipped()
-        .onAppear {
-            self.updatePresentationActivity(self.isActive)
+        .onFluidPagePresented { self.updatePresentationActivity(self.isActive) }
+        .onDisappear {
+            guard !self.isPrewarming else { return }
+            self.updatePresentationActivity(false)
         }
-        .onDisappear { self.updatePresentationActivity(false) }
         .onChange(of: self.isActive) { _, active in self.updatePresentationActivity(active) }
         .onChange(of: self.compactHistoryPresented) { _, presented in
             if presented { self.composerFocused = false }
@@ -145,17 +172,22 @@ struct CommandModeView: View {
             self.chatArea
             if let pending = self.service.pendingCommand {
                 self.pendingCommandView(pending)
-                    .frame(maxWidth: CommandWorkspaceLayout.conversationMaximumWidth)
-                    .padding(.horizontal, 20)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, FluidPageLayout.inset)
                     .padding(.bottom, 12)
             }
             self.inputArea
-                .frame(maxWidth: CommandWorkspaceLayout.conversationMaximumWidth)
-                .padding(.horizontal, 20)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, FluidPageLayout.inset)
                 .padding(.bottom, 16)
                 .padding(.top, 8)
         }
         .frame(maxWidth: .infinity)
+        .dropDestination(for: URL.self) { urls, _ in
+            guard let url = urls.first(where: \.isFileURL), self.attachmentBlockingReason == nil else { return false }
+            self.attachImage(at: url)
+            return true
+        } isTargeted: { self.isDropTargeted = $0 }
     }
 
     private func headerView(historyVisible: Bool, isWide: Bool) -> some View {
@@ -185,13 +217,12 @@ struct CommandModeView: View {
 
     private var chatArea: some View {
         ScrollViewReader { proxy in
-            ScrollView {
+            FluidScrollView {
                 if self.service.conversationHistory.isEmpty && !self.service.isProcessing {
                     self.emptyState
-                        .frame(maxWidth: CommandWorkspaceLayout.conversationMaximumWidth)
                         .frame(maxWidth: .infinity)
                         .padding(.top, 56)
-                        .padding(.horizontal, 20)
+                        .padding(.horizontal, FluidPageLayout.inset)
                 } else {
                     LazyVStack(alignment: .leading, spacing: 24) {
                         if let session = self.chatStore.currentSession {
@@ -210,9 +241,8 @@ struct CommandModeView: View {
                         }
                         Color.clear.frame(height: 1).id("bottom")
                     }
-                    .frame(maxWidth: CommandWorkspaceLayout.conversationMaximumWidth, alignment: .leading)
-                    .frame(maxWidth: .infinity)
-                    .padding(.horizontal, 20)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, FluidPageLayout.inset)
                     .padding(.vertical, 24)
                 }
             }
@@ -247,7 +277,7 @@ struct CommandModeView: View {
                     } label: {
                         Label("Latest", systemImage: "arrow.down")
                     }
-                    .fluidGlassAction()
+                    .fluidAction()
                     .padding(.bottom, 8)
                 }
             }
@@ -304,7 +334,7 @@ struct CommandModeView: View {
             .foregroundStyle(self.theme.palette.secondaryText)
             if self.settings.showThinkingTokens, !self.service.streamingThinkingText.isEmpty {
                 DisclosureGroup("Thinking", isExpanded: self.$isThinkingExpanded) {
-                    ScrollView {
+                    FluidScrollView {
                         Text(self.service.streamingThinkingText)
                             .font(self.theme.typography.bodySmall)
                             .foregroundStyle(self.theme.palette.secondaryText)
@@ -348,7 +378,7 @@ struct CommandModeView: View {
             if let purpose = pending.purpose {
                 Text(purpose).font(self.theme.typography.bodySmall).foregroundStyle(self.theme.palette.secondaryText)
             }
-            ScrollView {
+            FluidScrollView {
                 Text(pending.command)
                     .font(.fluidSystem(size: 13, design: .monospaced))
                     .textSelection(.enabled)
@@ -364,7 +394,7 @@ struct CommandModeView: View {
                     Button("Cancel") {
                         guard self.service.pendingCommand?.id == pending.id, !self.service.isProcessing else { return }
                         self.service.cancelPendingCommand()
-                    }.fluidGlassAction()
+                    }.fluidAction()
                     Button {
                         Task {
                             guard self.service.pendingCommand?.id == pending.id, !self.service.isProcessing else { return }
@@ -373,13 +403,13 @@ struct CommandModeView: View {
                     } label: {
                         Label("Run command", systemImage: "play.fill")
                     }
-                    .fluidGlassAction(prominent: true)
+                    .fluidAction(.primary)
                 }
             }
         }
         .padding(16)
         .background(self.theme.palette.elevatedCardBackground, in: RoundedRectangle(cornerRadius: 16))
-        .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(self.theme.palette.warning.opacity(0.45)) }
+        .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(self.theme.palette.separator) }
     }
 
     // MARK: - Composer
@@ -388,16 +418,24 @@ struct CommandModeView: View {
         VStack(alignment: .leading, spacing: 10) {
             if let issue = self.settings.commandModeReadinessIssue {
                 HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.circle").foregroundStyle(self.theme.palette.warning)
+                    Image(systemName: "exclamationmark.circle").foregroundStyle(self.theme.palette.primaryText)
                     Text(issue).font(self.theme.typography.caption)
                 }
                 .foregroundStyle(self.theme.palette.secondaryText)
             }
             VStack(alignment: .leading, spacing: 16) {
+                if let attachment = self.attachment {
+                    self.attachmentPreview(attachment)
+                }
+                if let error = self.attachmentError {
+                    Text(error)
+                        .font(self.theme.typography.caption)
+                        .foregroundStyle(self.theme.palette.primaryText)
+                }
                 TextField("Ask anything…", text: self.inputText, axis: .vertical)
                     .textFieldStyle(.plain)
                     .font(self.theme.typography.statement)
-                    .lineLimit(3...8)
+                    .lineLimit(1...8)
                     .focused(self.$composerFocused)
                     .onSubmit { self.submitCommand() }
                     .accessibilityLabel("Message")
@@ -414,11 +452,42 @@ struct CommandModeView: View {
                 }
             }
             .padding(20)
-            .background(self.theme.palette.elevatedCardBackground, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+            .background(self.theme.look.card.top, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
             .overlay {
                 RoundedRectangle(cornerRadius: 24, style: .continuous)
-                    .strokeBorder(self.theme.palette.cardBorder.opacity(self.composerFocused ? 0.9 : 0.55))
+                    .strokeBorder(
+                        self.isDropTargeted ? self.theme.palette.accent : self.theme.palette.cardBorder.opacity(self.composerFocused ? 0.9 : 0.55),
+                        lineWidth: self.isDropTargeted ? 2 : 1
+                    )
                     .allowsHitTesting(false)
+            }
+            // Where the page starts: the box you type in.
+            .fluidLeadGlow(cornerRadius: 24, isEmphasized: self.isDropTargeted)
+        }
+    }
+
+    private func attachmentPreview(_ attachment: CommandImageAttachment) -> some View {
+        HStack(spacing: 10) {
+            if let image = NSImage(data: attachment.jpeg) {
+                Image(nsImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .frame(width: 56, height: 56)
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .accessibilityLabel("Attached image")
+            }
+            Button {
+                self.setAttachment(nil)
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+            }
+            .fluidAction(size: .icon, quiet: true)
+            .help("Remove image")
+            .accessibilityLabel("Remove image")
+            if self.selectedModelDoesAcceptImages == false {
+                Text("The selected model can't view images. Pick another model or remove the image.")
+                    .font(self.theme.typography.caption)
+                    .foregroundStyle(self.theme.palette.primaryText)
             }
         }
     }
@@ -433,7 +502,7 @@ struct CommandModeView: View {
         } label: {
             Label(self.settings.commandModeConfirmBeforeExecute ? "Ask first" : "Run directly", systemImage: self.settings.commandModeConfirmBeforeExecute ? "checkmark.shield" : "exclamationmark.shield")
         }
-        .fluidDropdownStyle(appearance: .inline, tone: self.settings.commandModeConfirmBeforeExecute ? self.theme.palette.secondaryText : self.theme.palette.warning)
+        .fluidDropdownStyle(appearance: .inline, tone: self.settings.commandModeConfirmBeforeExecute ? self.theme.palette.secondaryText : self.theme.palette.primaryText)
         .accessibilityLabel("Command approval")
         .accessibilityValue(self.settings.commandModeConfirmBeforeExecute ? "Ask before risky commands" : "Run without asking")
         .help("Choose whether potentially destructive commands require your approval")
@@ -444,13 +513,18 @@ struct CommandModeView: View {
             self.modelSelector
             FluidGlassControlGroup {
                 HStack(spacing: 8) {
+                    Button(action: self.chooseImage) {
+                        Image(systemName: "paperclip")
+                    }
+                    .fluidAction(size: .icon, quiet: true)
+                    .disabled(self.attachmentBlockingReason != nil || self.ownsASRRecording)
+                    .help(self.attachmentBlockingReason ?? "Attach an image, or drop one here")
+                    .accessibilityLabel("Attach image")
                     Button(action: self.toggleRecording) {
                         Image(systemName: self.ownsASRRecording ? "mic.fill" : "mic")
-                            .font(.fluidSystem(size: 20))
-                            .frame(width: 24, height: 24)
-                            .foregroundStyle(self.ownsASRRecording ? Color.red : self.theme.palette.secondaryText)
+                            .foregroundStyle(self.ownsASRRecording ? self.theme.look.destructive : self.theme.palette.secondaryText)
                     }
-                    .fluidGlassAction(circular: true, quiet: true)
+                    .fluidAction(size: .icon, quiet: true)
                     .disabled(self.isSubmissionPending || self.service.isProcessing || self.service.pendingCommand != nil || self.isASRStartPending || self.isASRStopPending || (self.asr.isRunning && !self.ownsASRRecording))
                     .help(self.ownsASRRecording ? "Stop recording and send" : "Speak a command")
                     .accessibilityLabel(self.ownsASRRecording ? "Stop recording and send" : "Speak a command")
@@ -458,11 +532,8 @@ struct CommandModeView: View {
                         if self.ownsASRRecording { self.toggleRecording() } else { self.submitCommand() }
                     } label: {
                         Image(systemName: self.ownsASRRecording ? "stop.fill" : "arrow.up")
-                            .font(.fluidSystem(size: 17, weight: .semibold))
-                            .frame(width: 24, height: 24)
-                            .foregroundStyle(self.theme.palette.windowBackground)
                     }
-                    .fluidGlassAction(prominent: true, circular: true, tone: self.theme.palette.primaryText)
+                    .fluidAction(.primary, size: .icon)
                     .disabled(self.ownsASRRecording ? self.isASRStopPending : !self.canSubmitCommand)
                     .help(self.ownsASRRecording ? "Stop recording and send" : "Send message")
                     .accessibilityLabel(self.ownsASRRecording ? "Stop recording and send" : "Send message")
@@ -491,7 +562,7 @@ struct CommandModeView: View {
         .disabled(!self.canChangeSession)
         .help(self.sessionBlockingReason ?? "Search models across verified providers")
         .accessibilityLabel("Choose model")
-        .popover(isPresented: self.$showModelPicker, arrowEdge: .top) {
+        .fluidPopover(isPresented: self.$showModelPicker, arrowEdge: .top) {
             CommandModelPicker(
                 options: self.modelOptions,
                 selectedProviderID: self.selectedModelProviderID,
@@ -512,9 +583,13 @@ struct CommandModeView: View {
         return nil
     }
 
-    private var canChangeSession: Bool { self.sessionBlockingReason == nil }
+    private var canChangeSession: Bool {
+        self.sessionBlockingReason == nil
+    }
+
     private var canSubmitCommand: Bool {
-        !self.inputText.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        (!self.inputText.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || self.attachment != nil) &&
+            (self.attachment == nil || self.selectedModelDoesAcceptImages != false) &&
             !self.compactHistoryPresented && self.canChangeSession && self.settings.commandModeReadinessIssue == nil
     }
 
@@ -588,6 +663,7 @@ struct CommandModeView: View {
         let sessionID = self.service.currentChatID
         let draft = self.inputText.wrappedValue
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let image = self.attachment
         self.isSubmissionPending = true
         Task {
             defer { self.isSubmissionPending = false }
@@ -595,9 +671,40 @@ struct CommandModeView: View {
                   !self.service.isProcessing, self.service.pendingCommand == nil,
                   self.settings.commandModeReadinessIssue == nil else { return }
             if self.drafts.text(for: sessionID) == draft { self.drafts.set("", for: sessionID) }
+            if let sessionID, self.attachments[sessionID] == image { self.attachments[sessionID] = nil }
+            self.attachmentError = nil
             self.followsLatestMessage = true
-            await self.service.processUserCommand(text)
+            await self.service.processUserCommand(text, image: image)
         }
+    }
+
+    private func chooseImage() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.image]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.message = "Choose an image to send with your message"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        self.attachImage(at: url)
+    }
+
+    private func attachImage(at url: URL) {
+        let sessionID = self.service.currentChatID
+        Task {
+            do {
+                let image = try await CommandImageAttachment.load(path: url.path)
+                guard self.service.currentChatID == sessionID else { return }
+                self.setAttachment(image)
+            } catch {
+                self.attachmentError = error.localizedDescription
+            }
+        }
+    }
+
+    private func setAttachment(_ image: CommandImageAttachment?) {
+        guard let sessionID = self.service.currentChatID else { return }
+        self.attachments[sessionID] = image
+        self.attachmentError = nil
     }
 
     private func refreshModelCatalog() {

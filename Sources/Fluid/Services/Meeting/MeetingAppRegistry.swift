@@ -2,7 +2,7 @@ import Foundation
 
 /// Detection tier for a registry app. Tier 1 (native) is default-on; Tier 2 (browser) is an
 /// opt-in sub-toggle because it reads the frontmost tab's URL.
-nonisolated enum MeetingDetectionTier: Sendable, Equatable {
+nonisolated enum MeetingDetectionTier: Equatable {
     case nativeTier1
     case browserTier2
 }
@@ -29,6 +29,7 @@ nonisolated enum MeetingAppRegistry {
         "company.thebrowser.Browser",
         "com.microsoft.edgemac",
         "com.brave.Browser",
+        "net.imput.helium",
     ]
 
     /// PWA windows report a per-app bundle ID with one of these prefixes. Firefox has no PWA
@@ -97,6 +98,7 @@ nonisolated enum MeetingAppRegistry {
         "company.thebrowser.Browser",
         "com.microsoft.edgemac",
         "com.brave.Browser",
+        "net.imput.helium",
         "org.mozilla.firefox",
         "com.duckduckgo.macos.browser",
     ]
