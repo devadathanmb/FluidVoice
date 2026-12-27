@@ -27,7 +27,6 @@ struct StatsView: View {
                     self.invitation.request = nil
                     guard self.stats.yearReview?.period.year == year else { return }
                     self.playingYear = year
-                    AnalyticsService.shared.recordReview(.played(request.source))
                     proxy.scrollTo(year, anchor: .top)
                     self.invitation.consume(year: year)
                 }

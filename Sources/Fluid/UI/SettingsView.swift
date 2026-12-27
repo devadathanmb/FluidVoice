@@ -20,7 +20,6 @@ struct SettingsView: View {
     @Environment(\.theme) private var theme
     @Environment(\.accessibilityReduceMotion) private var accessibilityReduceMotion
     @ObservedObject private var settings = SettingsStore.shared
-    @ObservedObject private var updater = SimpleUpdater.shared
     @ObservedObject private var seasonalTheme = SeasonalTheme.shared
     let selectedSection: SettingsSection
     let searchResults: [SettingsSearchResult]
@@ -54,15 +53,6 @@ struct SettingsView: View {
     @State private var cachedDefaultInputUID: String = ""
     @State private var cachedDefaultOutputName: String = ""
 
-    @State private var showAnalyticsPrivacy: Bool = false
-    @State private var analyticsOptOut: AnalyticsReport?
-    @State private var rollbackVersion: String = ""
-    @State private var isRollingBack: Bool = false
-    @State private var rollbackOptions: [SimpleUpdater.ReleaseBuildOption] = []
-    @State private var selectedRollbackVersion = ""
-    @State private var isLoadingRollbackVersions = false
-    @State private var rollbackVersionsLoaded = false
-    @State private var rollbackVersionsError: String?
     @State private var audioHistoryBudgetText: String = Self.audioBudgetText(for: SettingsStore.shared.audioHistoryBudgetGB)
     @State private var audioHistoryUsageBytes: Int64 = 0
     @State private var draggedMicrophoneUID: String?
@@ -80,10 +70,6 @@ struct SettingsView: View {
 
     private func isRecording(_ target: ShortcutRecordingTarget) -> Bool {
         self.activeShortcutRecordingTarget == target
-    }
-
-    private var currentAppVersion: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "Unknown"
     }
 
     private var appDisplayName: String {
@@ -166,36 +152,12 @@ struct SettingsView: View {
             }
         }
         .id(self.selectedSection)
-        .fluidPopup(isPresented: self.$showAnalyticsPrivacy, size: .fitted) {
-            AnalyticsPrivacyView()
-        }
-        .fluidPopup(item: self.$analyticsOptOut, size: .fitted) { report in
-            self.analyticsOptOutConfirmation(for: report)
-        }
         .task(id: self.selectedSection) {
             await self.prepareSelectedSection()
         }
         .onChange(of: self.visualizerNoiseThreshold) { _, newValue in
             SettingsStore.shared.visualizerNoiseThreshold = newValue
         }
-    }
-
-    static func analyticsToggleBinding(
-        for report: AnalyticsReport,
-        sharing: Binding<Bool>,
-        confirmingOptOut: Binding<AnalyticsReport?>
-    ) -> Binding<Bool> {
-        Binding(
-            get: { sharing.wrappedValue },
-            set: { requested in
-                guard confirmingOptOut.wrappedValue == nil, requested != sharing.wrappedValue else { return }
-                if requested {
-                    sharing.wrappedValue = true
-                } else {
-                    confirmingOptOut.wrappedValue = report
-                }
-            }
-        )
     }
 
     private var fluidMeetPage: some View {
@@ -649,11 +611,6 @@ struct SettingsView: View {
             .settingsSearchTarget(self.selectedSection.searchTarget)
             .environment(\.settingsSearchPresentation, self.settingsSearchPresentation)
         }
-    }
-
-    private func openIssueReportingPage() {
-        guard let url = URL(string: "https://github.com/altic-dev/Fluid-oss/issues/new/choose") else { return }
-        NSWorkspace.shared.open(url)
     }
 
     private func exportBackup() {
@@ -1473,9 +1430,7 @@ private extension SettingsView {
         guard !Task.isCancelled else { return }
         switch self.selectedSection {
         case .general:
-            self.refreshRollbackState()
             await self.settings.refreshLaunchAtStartupStatusInBackground()
-            await self.loadRollbackVersions()
         case .audio:
             await self.prepareAudioSettings()
         case .dictation:
@@ -2061,7 +2016,6 @@ private extension SettingsView {
                 self.accessibilityAccessGroup
             }
             self.dictationBehaviorGroups
-            self.analyticsPrivacyGroup
         }
     }
 
@@ -2290,70 +2244,6 @@ private extension SettingsView {
         }
     }
 
-    private func analyticsToggle(for report: AnalyticsReport) -> Binding<Bool> {
-        Self.analyticsToggleBinding(
-            for: report,
-            sharing: Binding(
-                get: { self.settings.shares(report) },
-                set: { self.settings.setSharing($0, for: report) }
-            ),
-            confirmingOptOut: self.$analyticsOptOut
-        )
-    }
-
-    private func analyticsOptOutConfirmation(for report: AnalyticsReport) -> some View {
-        let other: AnalyticsReport = report == .daily ? .detailed : .daily
-        let remaining = other == .daily ? "Daily usage sharing will stay on." : "Detailed analytics will stay on."
-        let message = self.settings.shares(other) ? remaining : "This will stop all analytics."
-        let spacing = self.theme.metrics.spacing
-        return VStack(alignment: .leading, spacing: spacing.xl) {
-            Text(report == .daily ? "Turn off daily usage sharing?" : "Turn off detailed analytics?")
-                .fluidText(.sheetTitle)
-            Text("Unsent reports for this setting will be deleted. \(message)")
-                .fluidText(.body)
-                .foregroundStyle(self.theme.look.secondaryText)
-                .fixedSize(horizontal: false, vertical: true)
-            HStack(spacing: spacing.sm) {
-                Button("Cancel") { self.analyticsOptOut = nil }
-                    .fluidAction(size: .large, fillsWidth: true)
-                    .keyboardShortcut(.cancelAction)
-                Button("Turn Off") {
-                    self.settings.setSharing(false, for: report)
-                    self.analyticsOptOut = nil
-                }
-                .fluidAction(.primary, size: .large, fillsWidth: true)
-                .keyboardShortcut(.defaultAction)
-            }
-        }
-        .padding(spacing.xxl)
-        .frame(width: AppTheme.Look.confirmationWidth)
-        .fixedSize(horizontal: false, vertical: true)
-        .background(self.theme.look.sheet)
-    }
-
-    private var analyticsPrivacyGroup: some View {
-        FluidSettingsGroup(title: "Privacy", footnote: "Turn off both switches to stop all analytics.") {
-            self.switchRow(
-                title: "Share daily usage",
-                description: "Send just one ping a day to help us count how many people use FluidVoice.",
-                isOn: self.analyticsToggle(for: .daily)
-            )
-            FluidSettingsRow(
-                title: "Share detailed analytics",
-                description: "Share feature use, performance and device details."
-            ) {
-                HStack(spacing: self.theme.metrics.spacing.md) {
-                    Button("What we collect") { self.showAnalyticsPrivacy = true }
-                        .fluidAction()
-                    Toggle("Share detailed analytics", isOn: self.analyticsToggle(for: .detailed))
-                        .fluidSettingsSwitch()
-                }
-                .fixedSize()
-            }
-        }
-        .settingsSearchTarget(.analyticsPrivacy)
-    }
-
     // MARK: - General page
 
     private var generalPage: some View {
@@ -2410,8 +2300,6 @@ private extension SettingsView {
                     .settingsSearchTarget(theme == .snow ? .snowfall : .summerSun)
                 }
             }
-
-            self.updatesGroup
         }
     }
 
@@ -2459,249 +2347,6 @@ private extension SettingsView {
             .padding(3)
             .overlay(Circle().strokeBorder(isSelected ? self.theme.look.text : .clear, lineWidth: 1.5))
             .frame(width: 26, height: 26)
-    }
-
-    private var updatesGroup: some View {
-        FluidSettingsGroup(title: "Updates") {
-            FluidSettingsRow(title: "Version \(self.currentAppVersion)", description: self.lastUpdateCheckLabel) {
-                self.updateActions
-            }
-
-            if self.updater.isCheckingForUpdates || self.updater.isUpdateInProgress || self.updater.availableUpdateVersion != nil {
-                FluidSettingsBlock { self.updateCheckStatus }
-            }
-
-            self.switchRow(
-                title: "Automatic update checks",
-                description: "Check for new versions once per hour.",
-                isOn: Binding(
-                    get: { self.settings.autoUpdateCheckEnabled },
-                    set: { self.settings.autoUpdateCheckEnabled = $0 }
-                )
-            )
-            self.switchRow(
-                title: "Show update pop-ups",
-                description: "When off, available updates still appear in the top bar and here.",
-                isOn: Binding(
-                    get: { self.settings.showUpdatePopups },
-                    set: { self.settings.showUpdatePopups = $0 }
-                )
-            )
-            self.switchRow(
-                title: "Include beta releases",
-                description: "Check stable and preview releases. Preview builds may be less reliable.",
-                isOn: Binding(
-                    get: { self.settings.betaReleasesEnabled },
-                    set: { self.settings.betaReleasesEnabled = $0 }
-                )
-            )
-            self.rollbackControls
-        }
-        .settingsSearchTarget(.automaticUpdates)
-    }
-
-    private var lastUpdateCheckLabel: String {
-        self.settings.lastUpdateCheckDate.map {
-            "Checked " + $0.formatted(.dateTime.month(.abbreviated).day().hour().minute())
-        } ?? "Not checked yet"
-    }
-
-    /// "View Update" is the page's one main action, and only while an update is waiting.
-    private var updateActions: some View {
-        HStack(spacing: self.theme.metrics.spacing.sm) {
-            Button(self.updateActionTitle) {
-                if self.updater.availableUpdateVersion != nil {
-                    self.updater.showAvailableUpdate()
-                } else {
-                    self.updater.checkForUpdatesManually()
-                }
-            }
-            .fluidAction(self.updater.availableUpdateVersion != nil ? .primary : .secondary)
-            .disabled(self.updater.isCheckingForUpdates || self.updater.isUpdateInProgress || self.isRollingBack)
-
-            if self.updater.availableUpdateVersion != nil {
-                Button("Check Again") { self.updater.checkForUpdatesManually() }
-                    .fluidAction()
-                    .disabled(self.updater.isCheckingForUpdates || self.updater.isUpdateInProgress || self.isRollingBack)
-            }
-
-            Button("Release Notes") {
-                if let url = URL(string: "https://github.com/altic-dev/Fluid-oss/releases") {
-                    NSWorkspace.shared.open(url)
-                }
-            }
-            .fluidAction()
-        }
-        .fixedSize()
-    }
-
-    private var updateActionTitle: String {
-        if self.updater.isUpdateInProgress {
-            return "Installing…"
-        }
-        if self.updater.isCheckingForUpdates {
-            return "Checking…"
-        }
-        return self.updater.availableUpdateVersion == nil ? "Check for Updates" : "View Update"
-    }
-
-    @ViewBuilder private var updateCheckStatus: some View {
-        if self.updater.isCheckingForUpdates || self.updater.isUpdateInProgress {
-            HStack(spacing: 8) {
-                ProgressView().controlSize(.small)
-                Text(self.updater.isUpdateInProgress ? "Installing an update…" : "Checking for updates…")
-                    .fluidText(.body)
-                    .foregroundStyle(self.theme.look.secondaryText)
-            }
-        } else if let version = self.updater.availableUpdateVersion {
-            Label("Version \(version) is available", systemImage: "arrow.down.circle")
-                .fluidText(.rowTitle)
-                .foregroundStyle(self.theme.look.text)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-
-    private var rollbackControls: some View {
-        FluidSettingsRow(
-            title: "Roll back",
-            description: "Choose an earlier version. FluidVoice will restart.",
-            footnote: self.rollbackStatusNote
-        ) {
-            VStack(alignment: .trailing, spacing: self.theme.metrics.spacing.xs) {
-                HStack(spacing: self.theme.metrics.spacing.sm) {
-                    FluidDropdownPicker(
-                        "Rollback version",
-                        selectedTitle: self.selectedRollbackTitle,
-                        selection: self.$selectedRollbackVersion
-                    ) {
-                        Text("Choose a version").tag("")
-                        if !self.rollbackVersion.isEmpty {
-                            Text("\(self.rollbackVersion) · Saved on this Mac").tag("local")
-                        }
-                        ForEach(self.rollbackOptions, id: \.version) { option in
-                            Text(option.version).tag(option.version)
-                        }
-                    }
-                    .fluidDropdownStyle()
-                    .disabled(self.isRollingBack || self.updater.isUpdateInProgress)
-                    Button(self.isRollingBack ? "Rolling Back…" : "Roll Back") {
-                        self.restorePreviousVersion()
-                    }
-                    .fluidAction()
-                    .disabled(self.selectedRollbackVersion.isEmpty || self.isRollingBack || self.updater.isUpdateInProgress)
-                }
-                if self.rollbackVersionsError != nil {
-                    Button("Try Again") { Task { await self.loadRollbackVersions() } }
-                        .fluidAction()
-                }
-            }
-            .fixedSize()
-        }
-    }
-
-    /// Loading, failure or "nothing to roll back to", under the Roll back row.
-    private var rollbackStatusNote: String? {
-        if self.isLoadingRollbackVersions { return "Loading versions…" }
-        if let error = self.rollbackVersionsError { return error }
-        if self.rollbackOptions.isEmpty, self.rollbackVersion.isEmpty { return "No earlier versions are available." }
-        return nil
-    }
-
-    private var selectedRollbackTitle: String {
-        if self.selectedRollbackVersion == "local" {
-            return "\(self.rollbackVersion) · Saved on this Mac"
-        }
-        return self.selectedRollbackVersion.isEmpty ? "Choose a version" : self.selectedRollbackVersion
-    }
-
-    private func loadRollbackVersions() async {
-        guard !self.isLoadingRollbackVersions, !self.rollbackVersionsLoaded else { return }
-        self.isLoadingRollbackVersions = true
-        self.rollbackVersionsError = nil
-        defer { self.isLoadingRollbackVersions = false }
-        do {
-            let options = try await self.updater.fetchRecentReleaseBuildOptions(
-                owner: "altic-dev",
-                repo: "Fluid-oss",
-                limit: 12,
-                includePrerelease: true,
-                olderThanCurrent: true
-            )
-            try Task.checkCancellation()
-            self.rollbackOptions = options.filter {
-                $0.version.trimmingCharacters(in: CharacterSet(charactersIn: "v")) != self.rollbackVersion
-            }
-            self.rollbackVersionsLoaded = true
-        } catch {
-            self.rollbackVersionsError = self.rollbackVersion.isEmpty
-                ? "Couldn't load versions. Check your connection and try again."
-                : "Couldn't load online versions. Your saved version is still available."
-        }
-    }
-
-    private func restorePreviousVersion() {
-        guard !self.isRollingBack, !self.updater.isUpdateInProgress,
-              !self.selectedRollbackVersion.isEmpty else { return }
-        let useLocalBackup = self.selectedRollbackVersion == "local"
-        let targetVersion = useLocalBackup ? self.rollbackVersion : self.selectedRollbackVersion
-        guard !targetVersion.isEmpty else { return }
-        let infoText = targetVersion
-        let confirm = NSAlert()
-        confirm.messageText = "Roll back to \(infoText)?"
-        confirm.informativeText = "This will restore a previous app version and relaunch FluidVoice."
-        confirm.alertStyle = .warning
-        confirm.addButton(withTitle: "Roll Back")
-        confirm.addButton(withTitle: "Cancel")
-
-        guard confirm.runModal() == .alertFirstButtonReturn else { return }
-
-        self.isRollingBack = true
-        Task {
-            defer {
-                Task { @MainActor in
-                    self.isRollingBack = false
-                }
-            }
-
-            do {
-                if useLocalBackup {
-                    try await self.updater.rollbackToLatestBackup(expectedVersion: targetVersion)
-                } else {
-                    try await self.updater.installPreviousRelease(version: targetVersion)
-                }
-                await MainActor.run {
-                    let success = NSAlert()
-                    success.messageText = "Rollback Successful"
-                    success.informativeText = "Rolled back to \(targetVersion). FluidVoice will relaunch shortly."
-                    success.alertStyle = .informational
-                    success.addButton(withTitle: "Report Bug")
-                    success.addButton(withTitle: "OK")
-                    let response = success.runModal()
-                    if response == .alertFirstButtonReturn {
-                        self.openIssueReportingPage()
-                    }
-                }
-            } catch {
-                await MainActor.run {
-                    let fail = NSAlert()
-                    fail.messageText = "Rollback Failed"
-                    fail.informativeText = error.localizedDescription
-                    fail.alertStyle = .critical
-                    fail.addButton(withTitle: "OK")
-                    fail.runModal()
-                    self.refreshRollbackState()
-                }
-            }
-        }
-    }
-
-    private func refreshRollbackState() {
-        self.rollbackVersion = SimpleUpdater.shared.latestRollbackVersion() ?? ""
-        if self.selectedRollbackVersion.isEmpty, !self.rollbackVersion.isEmpty {
-            self.selectedRollbackVersion = "local"
-        } else if self.selectedRollbackVersion == "local", self.rollbackVersion.isEmpty {
-            self.selectedRollbackVersion = ""
-        }
     }
 }
 

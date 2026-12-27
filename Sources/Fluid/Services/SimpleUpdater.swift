@@ -135,12 +135,14 @@ final class SimpleUpdater: ObservableObject {
         let isPrerelease: Bool
     }
 
-    static let shared = SimpleUpdater()
+    static let shared = SimpleUpdater(allowsNetwork: false)
     init(
         session: URLSession = .shared,
         defaults: UserDefaults = .standard,
-        promptPresenter: UpdatePromptPresenter = .shared
+        promptPresenter: UpdatePromptPresenter = .shared,
+        allowsNetwork: Bool = true
     ) {
+        self.allowsNetwork = allowsNetwork
         self.updateSession = session
         self.updateDefaults = defaults
         self.updatePrompts = promptPresenter
@@ -149,6 +151,7 @@ final class SimpleUpdater: ObservableObject {
     @Published private(set) var availableUpdateVersion: String?
     @Published private(set) var isCheckingForUpdates = false
     @Published private(set) var isUpdateInProgress = false
+    private let allowsNetwork: Bool
     private let updateSession: URLSession
     private let updateDefaults: UserDefaults
     private let updatePrompts: UpdatePromptPresenter
@@ -812,6 +815,7 @@ final class SimpleUpdater: ObservableObject {
     }
 
     private func fetchReleases(owner: String, repo: String) async throws -> [GHRelease] {
+        guard self.allowsNetwork else { throw URLError(.unsupportedURL) }
         guard let releasesURL = URL(string: "https://api.github.com/repos/\(owner)/\(repo)/releases") else {
             throw SimpleUpdateError.invalidURL
         }

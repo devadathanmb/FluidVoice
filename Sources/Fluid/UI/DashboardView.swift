@@ -188,7 +188,7 @@ struct DashboardView: View {
             }
             if let year = self.stats.snapshot?.yearReview?.period.year, year != self.dismissedReviewYear {
                 ReviewHomeBanner(year: year) {
-                    AppNavigationRouter.shared.request(.yearReview(YearReviewRequest(year: year, source: .home)))
+                    AppNavigationRouter.shared.request(.yearReview(YearReviewRequest(year: year)))
                 } dismiss: {
                     self.dismissedReviewYear = year
                 }

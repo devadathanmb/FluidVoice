@@ -159,7 +159,7 @@ final class CompactSpeechModelReleaseCatalog: ObservableObject {
         await self.persistState()
     }
 
-    private func loadCacheIfNeeded() async {
+    func loadCacheIfNeeded() async {
         if let loadTask { await loadTask.value; return }
         guard !self.loadedCache else { return }
         let task = Task { [weak self] in

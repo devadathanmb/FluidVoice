@@ -258,7 +258,7 @@ private struct ReviewInvitationBanner: View {
             if self.available, let year = self.invitation.bannerYear {
                 Button {
                     self.invitation.bannerYear = nil
-                    AppNavigationRouter.shared.request(.yearReview(YearReviewRequest(year: year, source: .popup)))
+                    AppNavigationRouter.shared.request(.yearReview(YearReviewRequest(year: year)))
                 } label: {
                     HStack(spacing: 14) {
                         FluidVoiceBrandIcon(size: 40)

@@ -2304,29 +2304,6 @@ extension DictationE2ETests {
         }
     }
 
-    func testEditAnalyticsReportsResolvedEditModel() {
-        self.withRestoredDefaults(
-            keys: [
-                self.availableModelsByProviderKey,
-                self.rewriteModeLinkedToGlobalKey,
-                self.rewriteModeSelectedProviderIDKey,
-                self.rewriteModeSelectedModelKey,
-            ]
-        ) {
-            let settings = SettingsStore.shared
-            settings.rewriteModeLinkedToGlobal = false
-            settings.rewriteModeSelectedProviderID = "ollama"
-            settings.availableModelsByProvider = ["ollama": ["edit-model", "other-model"]]
-            settings.rewriteModeSelectedModel = "edit-model"
-
-            XCTAssertEqual(settings.effectiveRewriteModeSelectedModel, "edit-model")
-            XCTAssertEqual(
-                settings.analyticsAIModelDescriptor(for: .edit),
-                AnalyticsModelDescriptor(provider: "ollama", model: "edit-model")
-            )
-        }
-    }
-
     func testPrivateAIProviderDictationPromptSelection_allowsOffAndRestoresNonFluidPrompt() {
         self.withPromptAndProviderSettingsRestored {
             let settings = SettingsStore.shared

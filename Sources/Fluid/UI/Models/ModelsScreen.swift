@@ -7,7 +7,6 @@ struct ModelsScreen: View {
     @Binding var cleanupStyleToReveal: String?
     @Binding var activeShortcutRecordingTarget: ShortcutRecordingTarget?
     @Binding var shortcutRecordingMessage: String?
-    let openFeedback: (FeedbackDraft) -> Void
 
     @StateObject private var speech: VoiceEngineSettingsViewModel
     @StateObject private var enhancement: AIEnhancementSettingsViewModel
@@ -26,14 +25,12 @@ struct ModelsScreen: View {
         section: Binding<ModelsSection>,
         cleanupStyleToReveal: Binding<String?>,
         activeShortcutRecordingTarget: Binding<ShortcutRecordingTarget?>,
-        shortcutRecordingMessage: Binding<String?>,
-        openFeedback: @escaping (FeedbackDraft) -> Void
+        shortcutRecordingMessage: Binding<String?>
     ) {
         _section = section
         _cleanupStyleToReveal = cleanupStyleToReveal
         _activeShortcutRecordingTarget = activeShortcutRecordingTarget
         _shortcutRecordingMessage = shortcutRecordingMessage
-        self.openFeedback = openFeedback
         _speech = StateObject(wrappedValue: VoiceEngineSettingsViewModel(settings: SettingsStore.shared, appServices: appServices))
         let enhancement = AIEnhancementSettingsViewModel(
             settings: SettingsStore.shared,
@@ -66,8 +63,7 @@ struct ModelsScreen: View {
                     controller: self.cleanup,
                     content: self.cleanupPickerContent,
                     memoryBytes: self.memoryBytes,
-                    selectedModelID: self.$highlightedCleanupModelID,
-                    sendFeedback: self.sendCleanupFeedback
+                    selectedModelID: self.$highlightedCleanupModelID
                 ) {
                     self.backButton()
                 }
@@ -357,19 +353,6 @@ struct ModelsScreen: View {
             models: PrivateAIModelRegistry.modelIDs().compactMap { PrivateAIModelRegistry.model(id: $0) },
             recommendedModelID: self.recommendedCleanupModelID
         )
-    }
-
-    private func sendCleanupFeedback(_ model: PrivateAIRegisteredModel) {
-        let draft = FeedbackDraft(
-            category: .issue,
-            message: """
-            I’d like better cleanup for \(self.cleanupPickerContent.languageName).
-            Cleanup model: \(model.displayName)
-            Speech model: \(self.settings.selectedSpeechModel.humanReadableName)
-            """,
-            includeDetails: true
-        )
-        self.openFeedback(draft)
     }
 }
 

@@ -1558,16 +1558,6 @@ final class SettingsStore: ObservableObject {
         }
     }
 
-    func shares(_ report: AnalyticsReport) -> Bool {
-        report.store.installID != nil
-    }
-
-    func setSharing(_ enabled: Bool, for report: AnalyticsReport) {
-        guard enabled != self.shares(report) else { return }
-        self.objectWillChange.send()
-        AnalyticsService.shared.setEnabled(enabled, for: report)
-    }
-
     var privateAIInterestCaptured: Bool {
         get { self.defaults.bool(forKey: Keys.privateAIInterestCaptured) }
         set {
@@ -3213,8 +3203,18 @@ final class SettingsStore: ObservableObject {
         !self.onboardingCompleted
     }
 
-    var analyticsOnboardingOrigin: AnalyticsOnboardingOrigin {
-        self.defaults.bool(forKey: Keys.manualOnboardingResetRequested) ? .manualRestart : .firstRun
+    var isFirstRunOnboarding: Bool {
+        !self.defaults.bool(forKey: Keys.manualOnboardingResetRequested)
+    }
+
+    private var firstOpenAt: Date? {
+        (self.defaults.object(forKey: "AnalyticsFirstOpenAt") as? TimeInterval).map(Date.init(timeIntervalSince1970:))
+    }
+
+    func ensureFirstOpenRecorded() -> Bool {
+        guard self.firstOpenAt == nil else { return false }
+        self.defaults.set(Date().timeIntervalSince1970, forKey: "AnalyticsFirstOpenAt")
+        return true
     }
 
     var shouldPromptAccessibilityOnLaunch: Bool {
@@ -3262,7 +3262,7 @@ final class SettingsStore: ObservableObject {
     private func repairForcedOnboardingResetIfNeeded() {
         // 1.6.2 briefly used OnboardingGeneration to force every install through onboarding.
         // Restore existing users who were reset by that migration while keeping fresh installs intact.
-        let hadOpenedBeforeForcedReset = AnalyticsIdentityStore.shared.firstOpenAt.map {
+        let hadOpenedBeforeForcedReset = self.firstOpenAt.map {
             $0 < Self.forcedOnboardingResetIntroducedAt
         } ?? false
         let hasExistingInstallSignal = self.hasLegacyUsageSignals() || hadOpenedBeforeForcedReset
@@ -3963,8 +3963,6 @@ final class SettingsStore: ObservableObject {
             showUpdatePopups: self.showUpdatePopups,
             betaReleasesEnabled: self.betaReleasesEnabled,
             enableDebugLogs: self.enableDebugLogs,
-            shareAnonymousAnalytics: self.shares(.detailed),
-            shareDailyUsage: self.shares(.daily),
             pressAndHoldMode: self.pressAndHoldMode,
             hotkeyMode: self.hotkeyMode,
             holdSpaceToMute: self.holdSpaceToMute,
@@ -4145,8 +4143,6 @@ final class SettingsStore: ObservableObject {
         self.betaReleasesEnabled = payload.betaReleasesEnabled
         self.enableDebugLogs = payload.enableDebugLogs
         // An older backup must never silently reverse a local opt-out.
-        if !(payload.shareDailyUsage ?? payload.shareAnonymousAnalytics) { self.setSharing(false, for: .daily) }
-        if !payload.shareAnonymousAnalytics { self.setSharing(false, for: .detailed) }
         self.hotkeyMode = payload.hotkeyMode ?? (payload.pressAndHoldMode ? .hold : .toggle)
         self.holdSpaceToMute = payload.holdSpaceToMute ?? false
         self.enableStreamingPreview = payload.enableStreamingPreview
@@ -4846,24 +4842,6 @@ final class SettingsStore: ObservableObject {
             self.rewriteModeSelectedModel
         }
         return ModelRepository.eligibleModel(preferred: preferred, from: models) ?? ""
-    }
-
-    func analyticsAIModelDescriptor(for mode: AnalyticsUsageMode) -> AnalyticsModelDescriptor? {
-        let providerID: String
-        let selectedModel: String?
-        switch mode {
-        case .edit:
-            providerID = self.effectiveRewriteModeProviderID
-            selectedModel = self.effectiveRewriteModeSelectedModel
-        case .command:
-            providerID = self.commandModeLinkedToGlobal ? self.selectedProviderID : self.commandModeSelectedProviderID
-            selectedModel = self.commandModeLinkedToGlobal ? self.modelSelection(for: providerID) : self.commandModeSelectedModel
-        case .dictation, .meeting:
-            providerID = self.selectedProviderID
-            selectedModel = self.modelSelection(for: providerID)
-        }
-        guard !providerID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-        return AnalyticsModelDescriptor(provider: providerID, model: selectedModel ?? "unknown")
     }
 
     private func availableSelectedProviderID(for rawValue: String?) -> String {

@@ -51,8 +51,6 @@ struct TranscriptionHistoryView: View {
     @State private var pinnedOnly = false
     @State private var pinRevealRequest: HistoryPinRevealRequest?
     @State private var showClearConfirmation: Bool = false
-    @State private var showReportConfirmation: Bool = false
-    @State private var selectedReportEntry: TranscriptionHistoryEntry?
     @State private var audioEntryID: UUID?
     @State private var copiedEntryID: UUID?
     @State private var copyFeedbackTask: Task<Void, Never>?
@@ -156,17 +154,6 @@ struct TranscriptionHistoryView: View {
             }
         } message: {
             Text("This will permanently delete all \(self.historyStore.entries.count) transcription entries, including pinned entries. This action cannot be undone.")
-        }
-        .alert("Report Sent", isPresented: self.$showReportConfirmation) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text("Thank you for helping improve FluidVoice dictation.")
-        }
-        .fluidPopup(item: self.$selectedReportEntry, size: .fitted, dismissesOnOutsideClick: false) { entry in
-            TranscriptionFeedbackReportSheet(entry: entry) {
-                self.selectedReportEntry = nil
-                self.showReportConfirmation = true
-            }
         }
     }
 
@@ -349,7 +336,6 @@ struct TranscriptionHistoryView: View {
                 .help("Double-click to copy final text")
                 .accessibilityAddTraits(isSelected ? .isSelected : [])
                 .accessibilityAction(named: Text("Copy final text")) { self.copyFinalText(entry) }
-                .accessibilityAction(named: Text("Report issue")) { self.openFeedbackReport(for: entry) }
                 .accessibilityAction(named: Text(entry.isStarred ? "Unpin transcription" : "Pin transcription")) {
                     self.togglePin(entry)
                 }
@@ -369,15 +355,6 @@ struct TranscriptionHistoryView: View {
                     .focusable(false)
                     .help(isCopied ? "Copied" : "Copy final text")
                     .accessibilityLabel(isCopied ? "Copied" : "Copy final text")
-                    Button {
-                        self.openFeedbackReport(for: entry)
-                    } label: {
-                        Image(systemName: "flag")
-                    }
-                    .fluidAction(size: .icon, quiet: true)
-                    .focusable(false)
-                    .help("Report an issue with this dictation")
-                    .accessibilityLabel("Report issue")
                 }
                 .opacity(showsActions ? 1 : 0)
                 .disabled(!showsActions)
@@ -457,14 +434,6 @@ struct TranscriptionHistoryView: View {
             } label: {
                 Label("Reveal Audio", systemImage: "waveform")
             }
-        }
-
-        Divider()
-
-        Button {
-            self.openFeedbackReport(for: entry)
-        } label: {
-            Label("Report issue...", systemImage: "flag")
         }
 
         Divider()
@@ -576,8 +545,8 @@ struct TranscriptionHistoryView: View {
                         self.detailHeading(entry)
                         ViewThatFits(in: .horizontal) {
                             HStack(spacing: spacing.sm) { self.detailButtons(entry) }.fixedSize()
-                            HStack(spacing: spacing.sm) { self.detailButtons(entry, compact: true) }.fixedSize()
-                            FlowLayout(spacing: spacing.sm) { self.detailButtons(entry, compact: true) }
+                            HStack(spacing: spacing.sm) { self.detailButtons(entry) }.fixedSize()
+                            FlowLayout(spacing: spacing.sm) { self.detailButtons(entry) }
                         }
                     }
                 }
@@ -664,16 +633,7 @@ struct TranscriptionHistoryView: View {
         return ModelDisplayName.forID(model)
     }
 
-    @ViewBuilder private func detailButtons(_ entry: TranscriptionHistoryEntry, compact: Bool = false) -> some View {
-        if compact {
-            Button("Report issue", systemImage: "flag") { self.openFeedbackReport(for: entry) }
-                .labelStyle(.iconOnly)
-                .fluidAction(size: .icon)
-                .help("Report issue")
-        } else {
-            Button("Report issue") { self.openFeedbackReport(for: entry) }
-                .fluidAction()
-        }
+    @ViewBuilder private func detailButtons(_ entry: TranscriptionHistoryEntry) -> some View {
         let isCopied = self.copiedEntryID == entry.id
         Button { self.copyFinalText(entry) } label: { FluidCopyLabel(title: "Copy text", isCopied: isCopied) }
             .fluidAction(.primary)
@@ -749,10 +709,6 @@ struct TranscriptionHistoryView: View {
         return copied
     }
 
-    private func openFeedbackReport(for entry: TranscriptionHistoryEntry) {
-        self.selectedReportEntry = entry
-    }
-
     private func combinedText(for entry: TranscriptionHistoryEntry) -> String {
         "\(entry.rawText)\n\n\(entry.processedText)"
     }
@@ -816,134 +772,6 @@ struct TranscriptionHistoryView: View {
                 .foregroundStyle(self.theme.look.secondaryText)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-}
-
-private struct TranscriptionFeedbackReportSheet: View {
-    @Environment(\.fluidPopupClose) private var dismiss
-    @Environment(\.theme) private var theme
-
-    @State private var inputText: String
-    @State private var outputText: String
-    @State private var processingModel: String
-    @State private var comment: String
-    @State private var isSending: Bool = false
-    @State private var errorMessage: String?
-
-    let onSent: () -> Void
-
-    init(entry: TranscriptionHistoryEntry, onSent: @escaping () -> Void) {
-        _inputText = State(initialValue: entry.rawText)
-        _outputText = State(initialValue: entry.processedText)
-        _processingModel = State(initialValue: Self.reportModel(for: entry))
-        _comment = State(initialValue: "")
-        self.onSent = onSent
-    }
-
-    var body: some View {
-        let look = self.theme.look
-        let spacing = self.theme.metrics.spacing
-        VStack(alignment: .leading, spacing: spacing.lg) {
-            VStack(alignment: .leading, spacing: spacing.xs) {
-                Text("Share anonymous datapoint")
-                    .fluidText(.sheetTitle)
-                    .foregroundStyle(look.text)
-                Text("Help improve our model. Only the example shown below will be sent.")
-                    .fluidText(.body)
-                    .foregroundStyle(look.secondaryText)
-            }
-
-            self.feedbackField(title: "Raw Text", text: self.$inputText, height: 88)
-            self.feedbackField(title: "Processed Text", text: self.$outputText, height: 88)
-            self.feedbackField(title: "Processing Model", text: self.$processingModel, height: 40)
-            self.feedbackField(title: "Comment optional", text: self.$comment, height: 72)
-
-            if let errorMessage {
-                FluidWarningLabel(errorMessage)
-            }
-
-            HStack(spacing: spacing.sm) {
-                Spacer()
-                Button("Cancel") {
-                    self.dismiss()
-                }
-                .fluidAction(size: .large)
-                .keyboardShortcut(.cancelAction)
-                .disabled(self.isSending)
-
-                Button {
-                    Task {
-                        await self.sendReport()
-                    }
-                } label: {
-                    HStack(spacing: spacing.sm) {
-                        if self.isSending {
-                            ProgressView()
-                                .controlSize(.small)
-                                .fixedSize()
-                        }
-                        Text(self.isSending ? "Sending..." : "Send Example")
-                    }
-                }
-                .fluidAction(.primary, size: .large)
-                .keyboardShortcut(.defaultAction)
-                .disabled(self.isSendDisabled)
-            }
-        }
-        .padding(spacing.xl)
-        .frame(width: 520)
-    }
-
-    private var isSendDisabled: Bool {
-        self.isSending ||
-            (
-                self.inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-                    self.outputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ) ||
-            self.processingModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-
-    private func sendReport() async {
-        let payload = TranscriptionFeedbackReporter.Payload(
-            rawText: self.inputText.trimmingCharacters(in: .whitespacesAndNewlines),
-            processedText: self.outputText.trimmingCharacters(in: .whitespacesAndNewlines),
-            processingModel: self.processingModel.trimmingCharacters(in: .whitespacesAndNewlines),
-            comments: self.comment.trimmingCharacters(in: .whitespacesAndNewlines)
-        )
-
-        self.isSending = true
-        self.errorMessage = nil
-        do {
-            try await TranscriptionFeedbackReporter.submit(payload)
-            self.isSending = false
-            self.onSent()
-        } catch {
-            self.errorMessage = error.localizedDescription
-            self.isSending = false
-        }
-    }
-
-    private func feedbackField(title: String, text: Binding<String>, height: CGFloat) -> some View {
-        let look = self.theme.look
-        let shape = RoundedRectangle(cornerRadius: self.theme.metrics.corners.md, style: .continuous)
-        return VStack(alignment: .leading, spacing: self.theme.metrics.spacing.xs + 2) {
-            Text(title)
-                .fluidText(.label)
-                .foregroundStyle(look.secondaryText)
-
-            TextEditor(text: text)
-                .fluidText(.body)
-                .foregroundStyle(look.text)
-                .scrollContentBackground(.hidden)
-                .padding(self.theme.metrics.spacing.sm)
-                .frame(height: height)
-                .background(look.quietFill, in: shape)
-        }
-    }
-
-    private static func reportModel(for entry: TranscriptionHistoryEntry) -> String {
-        let model = entry.processingModel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return model.isEmpty ? "unknown" : model
     }
 }
 

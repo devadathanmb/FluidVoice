@@ -71,7 +71,6 @@ struct CleanupModelPicker<Back: View>: View {
     let content: CleanupModelPickerContent
     let memoryBytes: UInt64?
     @Binding var selectedModelID: String?
-    let sendFeedback: (PrivateAIRegisteredModel) -> Void
 
     @ViewBuilder let back: () -> Back
 
@@ -154,13 +153,8 @@ struct CleanupModelPicker<Back: View>: View {
     private var languageNotice: some View {
         FluidNoticeBanner(
             title: "No cleanup model lists support for \(self.content.languageName)",
-            message: "You can still try one, and it may work well. If it doesn’t, tell us and we’ll work on it."
-        ) {
-            Button("Send feedback") {
-                if let model = self.selectedModel { self.sendFeedback(model) }
-            }
-            .fluidAction()
-        }
+            message: "You can still try one, and it may work well."
+        ) { EmptyView() }
     }
 
     @ViewBuilder

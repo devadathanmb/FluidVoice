@@ -45,7 +45,6 @@ struct YearReviewCampaign {
 
 struct YearReviewRequest: Equatable {
     let year: Int
-    let source: AnalyticsReviewSource
 }
 
 @MainActor
@@ -55,17 +54,12 @@ final class YearReviewInvitation: ObservableObject {
     @Published var bannerYear: Int?
     @Published var request: YearReviewRequest?
     private var observations = Set<AnyCancellable>()
-    private var availability: AnyCancellable?
     private var delivery: Task<Void, Never>?
 
     private init() {}
 
     func prepare(fresh: Bool) {
         guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
-        self.availability = StatsSnapshotStore.shared.$snapshot
-            .compactMap { $0?.yearReview.map { Calendar.current.startOfDay(for: $0.period.now) } }
-            .removeDuplicates()
-            .sink { _ in AnalyticsService.shared.recordReview(.available) }
 
         let period = ReviewPeriod(now: Date(), calendar: .current)
         let campaign = YearReviewCampaign(defaults: .standard, year: period.year)

@@ -402,11 +402,6 @@ final class CommandModeService: ObservableObject {
         guard !trimmed.isEmpty || image != nil else { return }
         let text = trimmed.isEmpty ? "Attached an image." : text
 
-        AnalyticsService.shared.recordUsage(
-            mode: .command,
-            aiModel: SettingsStore.shared.analyticsAIModelDescriptor(for: .command)
-        )
-
         let requestStartIndex = self.conversationHistory.count
         self.isProcessing = true
         defer {
@@ -451,11 +446,6 @@ final class CommandModeService: ObservableObject {
         defer { MeetingSummaryActivityCoordinator.shared.endProcessing(summaryActivity) }
 
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
-
-        AnalyticsService.shared.recordUsage(
-            mode: .command,
-            aiModel: SettingsStore.shared.analyticsAIModelDescriptor(for: .command)
-        )
 
         // Add to both histories
         self.conversationHistory.append(Message(role: .user, content: text))

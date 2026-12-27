@@ -33,16 +33,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         }
     }
 
-    private let updatePromptPresenter = UpdatePromptPresenter.shared
-    #if DEBUG
-    private var updateUISimulationObserver: NSObjectProtocol?
-    #endif
-    private var updateCheckTimer: Timer?
     private var didRevealMainWindowOnLaunch = false
     private var didRequestMainWindowReopen = false
     private var shouldSuppressNextReopenActivation = false
     private var wasLaunchedAsLoginItem = false
-    private var analyticsActivationSuppressionDeadline: Date?
 
     var shouldPresentStartupMicrophoneNotice: Bool {
         !self.wasLaunchedAsLoginItem || SettingsStore.shared.showMainWindowAtLoginLaunch
@@ -50,9 +44,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         AccessibilityMessagingTimeout.configure()
-        #if DEBUG
-        self.updateUISimulationObserver = UpdatePromptSimulation.register(self)
-        #endif
         #if DEBUG
         // Must precede every Core Audio observer. Disabled unless explicitly
         // requested through the Phase 0 diagnostics environment.
@@ -72,7 +63,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         _ = TranscriptionHistoryStore.shared
         #if arch(arm64)
         Task {
-            await CompactSpeechModelReleaseCatalog.shared.refreshIfNeeded()
+            await CompactSpeechModelReleaseCatalog.shared.loadCacheIfNeeded()
             SpeechModelInstallationSnapshot.shared.refresh()
         }
         #endif
@@ -85,9 +76,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         let loginItemLaunch = Self.detectLoginItemLaunch()
         let sessionRestoreLaunch = !loginItemLaunch && LoginSessionLaunch.currentProcessStartedWithLoginSession()
         self.wasLaunchedAsLoginItem = loginItemLaunch || sessionRestoreLaunch
-        if self.wasLaunchedAsLoginItem {
-            self.analyticsActivationSuppressionDeadline = Date().addingTimeInterval(3)
-        }
         DebugLogger.shared.info(
             "Application launched [loginItemLaunch=\(loginItemLaunch), sessionRestoreLaunch=\(sessionRestoreLaunch)]",
             source: "AppDelegate"
@@ -114,19 +102,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
             }
         }
 
-        // Record first-open synchronously before async analytics bootstrap so
-        // onboarding initialization is deterministic on brand-new installs.
-        let isTrueFirstOpen = AnalyticsIdentityStore.shared.ensureFirstOpenRecorded()
+        let isTrueFirstOpen = SettingsStore.shared.ensureFirstOpenRecorded()
         SettingsStore.shared.bootstrapOnboardingState(isTrueFirstOpen: isTrueFirstOpen)
 
         YearReviewInvitation.shared.prepare(fresh: isTrueFirstOpen)
-        AnalyticsService.shared.bootstrap()
-
-        // Check for updates automatically if enabled (initial check on launch)
-        self.checkForUpdatesAutomatically()
-
-        // Schedule periodic update checks every hour while app is running
-        self.schedulePeriodicUpdateChecks()
 
         // Login Items can launch hidden; reveal the real SwiftUI window so ContentView startup runs.
         self.openMainWindowOnLaunch()
@@ -157,12 +136,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        #if DEBUG
-        if let observer = self.updateUISimulationObserver {
-            DistributedNotificationCenter.default().removeObserver(observer)
-            self.updateUISimulationObserver = nil
-        }
-        #endif
         if Self.restartPrepared {
             // Launch only after this process exits: never overlap two app instances.
             let helper = Process()
@@ -180,9 +153,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         }
         self.closeZeppelinForTermination()
         LocalAPIServer.shared.stop()
-        // Clean up the update check timer
-        self.updateCheckTimer?.invalidate()
-        self.updateCheckTimer = nil
         #if DEBUG
         AudioTopologyDiagnostics.shared.stop()
         #endif
@@ -280,12 +250,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         DispatchQueue.global(qos: .utility).async {
             try? KeychainService.shared.refreshCachedKeys()
         }
-        if let deadline = self.analyticsActivationSuppressionDeadline, Date().timeIntervalSinceReferenceDate <= deadline.timeIntervalSinceReferenceDate {
-            self.analyticsActivationSuppressionDeadline = nil
-        } else {
-            self.analyticsActivationSuppressionDeadline = nil
-            AnalyticsService.shared.recordAppActivity()
-        }
     }
 
     func userNotificationCenter(
@@ -307,7 +271,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
            year == ReviewPeriod.currentYear
         {
             DispatchQueue.main.async {
-                AppNavigationRouter.shared.request(.yearReview(YearReviewRequest(year: year, source: .notification)))
+                AppNavigationRouter.shared.request(.yearReview(YearReviewRequest(year: year)))
                 self.bringMainWindowToFront()
             }
         } else if payload == .aiProcessingFallback {
@@ -498,79 +462,4 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     func isMainWindow(_ window: NSWindow) -> Bool {
         MainWindowIdentity.matches(window)
     }
-
-    // MARK: - Periodic Update Checks
-
-    private func schedulePeriodicUpdateChecks() {
-        // Schedule a timer to check for updates every hour (3600 seconds)
-        // The actual check logic inside checkForUpdatesAutomatically() handles:
-        // - Whether auto-updates are enabled
-        // - Whether enough time has passed since last check
-        // - Whether the user snoozed the prompt
-        self.updateCheckTimer = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { [weak self] _ in
-            DebugLogger.shared.debug("Periodic update check timer fired", source: "AppDelegate")
-            self?.checkForUpdatesAutomatically()
-        }
-    }
-
-    // MARK: - Manual Update Check
-
-    @objc func checkForUpdatesManually() {
-        SimpleUpdater.shared.checkForUpdatesManually()
-    }
-
-    // MARK: - Automatic Update Check
-
-    private func checkForUpdatesAutomatically() {
-        #if DEBUG
-        guard !UpdatePromptSimulation.isEnabled else { return }
-        #endif
-        guard SettingsStore.shared.shouldCheckForUpdates() else { return }
-        Task {
-            // Keep the existing launch delay; the updater rechecks current preferences.
-            try? await Task.sleep(nanoseconds: 3_000_000_000)
-            guard !Task.isCancelled, SettingsStore.shared.shouldCheckForUpdates() else { return }
-            SimpleUpdater.shared.checkForUpdatesAutomatically()
-        }
-    }
-
-    @MainActor
-    private func showUpdateAlert(title: String, message: String) {
-        DebugLogger.shared.info("🔔 Showing alert: \(title)", source: "AppDelegate")
-        self.updatePromptPresenter.presentFloatingPrompt(
-            title: title,
-            message: message,
-            actions: [FloatingPromptAction(title: "OK") {}]
-        )
-    }
-
-    #if DEBUG
-    @MainActor
-    func simulateUpdateUI(_ scenario: String) {
-        guard UpdatePromptSimulation.isEnabled else { return }
-        switch scenario {
-        case "offer":
-            guard !SimpleUpdater.shared.isUpdateInProgress else { return }
-            SimpleUpdater.shared.simulationHasUpdate = true
-            SimpleUpdater.shared.checkForUpdatesAutomatically()
-        case "manual":
-            SimpleUpdater.shared.simulationHasUpdate = true
-            self.checkForUpdatesManually()
-        case "no-update":
-            SimpleUpdater.shared.simulationHasUpdate = false
-            self.checkForUpdatesManually()
-        case "progress":
-            Task { try? await SimpleUpdater.shared.checkAndUpdate(owner: "altic-dev", repo: "Fluid-oss") }
-        case "failure":
-            SimpleUpdater.shared.finishSimulatedUpdate()
-            self.showUpdateAlert(title: "Update Check Failed", message: "Simulated download failure. No update was downloaded or installed.")
-        case "dismiss":
-            SimpleUpdater.shared.finishSimulatedUpdate()
-            self.updatePromptPresenter.dismissAll()
-        default:
-            return
-        }
-        DebugLogger.shared.info("Update UI simulation: \(scenario)", source: "AppDelegate")
-    }
-    #endif
 }

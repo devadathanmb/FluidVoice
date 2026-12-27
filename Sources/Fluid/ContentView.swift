@@ -375,7 +375,6 @@ struct ContentView: View {
     @State private var savedProviders: [SettingsStore.SavedProvider] = []
     @State private var selectedProviderID: String = SettingsStore.shared.selectedProviderID
     @State private var isSidebarCollapsed = false
-    @State private var pendingFeedbackDraft: FeedbackDraft?
     #if DEBUG
     private var dictationModeSwitchASRForTesting: ASRService?
     private var dictationModeSwitchOnReadyForTesting: ((ContentView) -> Void)?
@@ -1115,7 +1114,7 @@ struct ContentView: View {
         return nil
     }
 
-    // MARK: - Analytics helpers
+    // MARK: - Model information
 
     private func currentDictationAIModelInfo(
         dictationSlot: SettingsStore.DictationShortcutSlot? = nil,
@@ -1137,27 +1136,6 @@ struct ContentView: View {
             provider: selectedModel.provider.rawValue.lowercased(),
             model: selectedModel.rawValue
         )
-    }
-
-    private func recordDictationUsage(
-        shouldUseAI: Bool,
-        dictationSlot: SettingsStore.DictationShortcutSlot?,
-        appBundleID: String,
-        snapshot: DictationStopSnapshot? = nil
-    ) -> (provider: String?, model: String?) {
-        let postProcessing = snapshot.map { (provider: Optional($0.route.providerKey), model: Optional($0.route.model)) } ?? self.currentDictationAIModelInfo(
-            dictationSlot: dictationSlot,
-            appBundleID: appBundleID
-        )
-        AnalyticsService.shared.recordUsage(
-            mode: .dictation,
-            transcriptionModel: self.settings.selectedSpeechModel.analyticsDescriptor,
-            aiModel: shouldUseAI ? AnalyticsModelDescriptor(
-                provider: postProcessing.provider ?? "unknown",
-                model: postProcessing.model ?? "unknown"
-            ) : nil
-        )
-        return postProcessing
     }
 
     // MARK: - Mode Transition Handler
@@ -1488,16 +1466,6 @@ struct ContentView: View {
         self.resetPendingShortcutState()
     }
 
-    private func openIssueReportingPage() {
-        guard let url = URL(string: "https://github.com/altic-dev/Fluid-oss/issues/new/choose") else { return }
-        NSWorkspace.shared.open(url)
-    }
-
-    private func openHelpDocumentation() {
-        guard let url = URL(string: "https://docs.altic.dev/") else { return }
-        NSWorkspace.shared.open(url)
-    }
-
     private var appSidebarView: some View {
         VStack(spacing: 0) {
             self.appSidebarSearch
@@ -1783,12 +1751,10 @@ struct ContentView: View {
         } label: {
             MainSidebarLabel(title: "Help", systemImage: "questionmark.circle", isCollapsed: self.isSidebarCollapsed, isSelected: self.isHelpHighlighted)
         }
-        // Change logs and Feedback open from this menu, so it shows as the current place while one is open.
         .buttonStyle(MainSidebarButtonStyle(isSelected: self.isHelpHighlighted, highlightInset: 3))
         .help("Open FluidVoice Help")
         .accessibilityLabel("Help")
-        .accessibilityHint("Documentation, what’s new, change logs, feedback, Fluid Intelligence demo, and replay onboarding")
-        .accessibilityAddTraits(self.isOnHelpPage ? .isSelected : [])
+        .accessibilityHint("What’s new, Fluid Intelligence demo, and replay onboarding")
         // Help sits at the bottom of the window, so its menu opens upward.
         .fluidPopover(isPresented: self.$isHelpMenuPresented, arrowEdge: .top) {
             self.helpMenu
@@ -1797,11 +1763,8 @@ struct ContentView: View {
 
     private var helpMenu: some View {
         FluidMenu {
-            FluidMenuItem(title: "Documentation", systemImage: "book") { self.openHelpDocumentation() }
             FluidMenuItem(title: "What’s new", systemImage: "gift") { self.showsReleaseHighlights = true }
                 .disabled(self.asr.isRunningOrStarting || self.asr.activeExclusiveActivity != nil || NotchContentState.shared.isProcessing)
-            FluidMenuItem(title: "Change logs", systemImage: "doc.text.magnifyingglass") { self.navigateToApp(.changelog) }
-            FluidMenuItem(title: "Send feedback", systemImage: "envelope") { self.navigateToApp(.feedback) }
             FluidMenuDivider()
             if PrivateAIProviderFeature.shared.isAvailable {
                 FluidMenuItem(title: "Try Fluid Intelligence", systemImage: "sparkles") { self.showsFluidIntelligenceDemo = true }
@@ -1817,11 +1780,7 @@ struct ContentView: View {
     }
 
     private var isHelpHighlighted: Bool {
-        self.isOnHelpPage || self.isHelpMenuPresented
-    }
-
-    private var isOnHelpPage: Bool {
-        !self.settingsNavigation.isPresented && (self.selectedSidebarItem == .changelog || self.selectedSidebarItem == .feedback)
+        self.isHelpMenuPresented
     }
 
     @ViewBuilder
@@ -1858,7 +1817,6 @@ struct ContentView: View {
     private func configureToolbarActions() {
         self.toolbarActions.toggleSidebar = self.toggleSidebar
         self.toolbarActions.openStats = { self.navigateToApp(.stats) }
-        self.toolbarActions.reportIssue = self.openIssueReportingPage
     }
 
     private var detailView: some View {
@@ -1945,11 +1903,7 @@ struct ContentView: View {
                 section: self.$modelsSection,
                 cleanupStyleToReveal: self.$cleanupStyleToReveal,
                 activeShortcutRecordingTarget: self.$activeShortcutRecordingTarget,
-                shortcutRecordingMessage: self.$shortcutRecordingMessage,
-                openFeedback: { draft in
-                    self.pendingFeedbackDraft = draft
-                    self.navigateToApp(.feedback)
-                }
+                shortcutRecordingMessage: self.$shortcutRecordingMessage
             ))
         case .fileTranscription:
             return AnyView(self.fileTranscriptionView)
@@ -1959,10 +1913,6 @@ struct ContentView: View {
             return AnyView(CustomDictionaryView(revealTarget: self.$appSearchRevealTarget))
         case .stats:
             return AnyView(self.statsView)
-        case .feedback:
-            return AnyView(FeedbackView(pendingDraft: self.$pendingFeedbackDraft))
-        case .changelog:
-            return AnyView(ChangelogView())
         case .commandMode:
             return AnyView(self.commandModeView)
         case .rewriteMode:
@@ -2074,7 +2024,7 @@ struct ContentView: View {
     private var hasPageToolbarActions: Bool {
         guard !self.settingsNavigation.isPresented else { return false }
         return switch self.selectedSidebarItem ?? .welcome {
-        case .models, .meetingTranscription, .stats, .commandMode, .customDictionary, .changelog: true
+        case .models, .meetingTranscription, .stats, .commandMode, .customDictionary: true
         default: false
         }
     }
@@ -3047,7 +2997,6 @@ struct ContentView: View {
         }
         DebugLogger.shared.info("Output route selected: \(route.rawValue)", source: "ContentView")
         self.appBench("stop_path_enter route=\(route.rawValue)")
-        let isOnboardingTryout = route == .onboardingSandbox && self.isOnboardingVoicePlaygroundStepActive
 
         // Check if we're in rewrite or command mode
         let modeAtStop = self.activeRecordingMode
@@ -3181,16 +3130,6 @@ struct ContentView: View {
             // preview before the existing empty-result dismissal path runs.
             NotchOverlayManager.shared.updateTranscriptionText("")
             DebugLogger.shared.debug("Transcription returned empty text", source: "ContentView")
-            if isOnboardingTryout {
-                if self.asr.lastStopOutcome == .failed {
-                    AnalyticsService.shared.recordOnboardingTryoutAttemptResult(
-                        outcome: .error,
-                        failureStage: .transcription
-                    )
-                } else {
-                    AnalyticsService.shared.recordOnboardingTryoutAttemptResult(outcome: .empty)
-                }
-            }
             if route == .normal, !wasRewriteMode, !wasCommandMode, !promptTest.isActive {
                 self.recordEmptyDictationPerformance(startedAt: pipelineStartedAt, asrMs: transcriptionDurationMilliseconds)
             }
@@ -3224,11 +3163,6 @@ struct ContentView: View {
                 return
             }
             DebugLogger.shared.info("Processing rewrite instruction (\(transcribedText.count) chars)", source: "ContentView")
-            AnalyticsService.shared.recordModelUsage(
-                role: .transcription,
-                mode: .edit,
-                descriptor: self.settings.selectedSpeechModel.analyticsDescriptor
-            )
             let appInfo = self.recordingAppInfo ?? self.getCurrentAppInfo()
             await self.processRewriteWithVoiceInstruction(transcribedText, appInfo: appInfo, lifecycleID: expectedOverlayLifecycleID)
             return
@@ -3238,11 +3172,6 @@ struct ContentView: View {
         if wasCommandMode {
             guard !cancelledAtASRStop else { return }
             DebugLogger.shared.info("Processing command (\(transcribedText.count) chars)", source: "ContentView")
-            AnalyticsService.shared.recordModelUsage(
-                role: .transcription,
-                mode: .command,
-                descriptor: self.settings.selectedSpeechModel.analyticsDescriptor
-            )
             await self.processCommandWithVoice(transcribedText, lifecycleID: expectedOverlayLifecycleID)
             return
         }
@@ -3448,10 +3377,6 @@ struct ContentView: View {
            self.isOnboardingVoicePlaygroundStepActive,
            !finalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         {
-            AnalyticsService.shared.finishOnboardingTryout(
-                outcome: .success,
-                failureStage: aiFallbackReason == nil ? nil : .postProcessing
-            )
             self.settings.onboardingPlaygroundValidated = true
             self.settings.playgroundUsed = true
             self.playgroundUsed = true
@@ -3489,26 +3414,18 @@ struct ContentView: View {
         let isFluidFrontmost = stopSnapshot
             .map { $0.target?.pid == ProcessInfo.processInfo.processIdentifier } ?? (NSWorkspace.shared.frontmostApplication?.bundleIdentifier == Bundle.main.bundleIdentifier)
 
-        // Persist analytics & history on the next run-loop turn after Cmd+V and overlay
+        // Persist history on the next run-loop turn after Cmd+V and overlay
         // dismissal so UI/disk work never delays the alpha-0 transaction commit or paste.
         let completionOutcome = self.cancelledOutputLifecycleID == expectedOverlayLifecycleID
             ? "cancelled" : (aiFallbackReason == nil ? "success" : "ai_fallback")
         var didPersistDictationSideEffects = false
         let runCompletedDictationSideEffects = {
-            _ = self.recordDictationUsage(
-                shouldUseAI: shouldUseAI,
-                dictationSlot: activeDictationSlot,
-                appBundleID: appInfo.bundleId,
-                snapshot: stopSnapshot
-            )
             self.recordCompletedDictationPerformance(
                 route: route,
                 pipelineStartedAt: pipelineStartedAt,
                 readyAt: finalTextReadyAt,
                 transcriptionDurationMilliseconds: transcriptionDurationMilliseconds,
                 aiProcessingDurationMilliseconds: aiProcessingDurationMilliseconds,
-                fluidModel: AnalyticsFluidIntelligenceModel(modelID: postProcessingModel),
-                tokensPerSecond: aiTokensPerSecond,
                 outcome: completionOutcome
             )
             if shouldPersistOutputs, !sendsExistingDraft, SettingsStore.shared.saveTranscriptionHistory {
@@ -3952,8 +3869,6 @@ struct ContentView: View {
         readyAt: TimeInterval = ProcessInfo.processInfo.systemUptime,
         transcriptionDurationMilliseconds: Int?,
         aiProcessingDurationMilliseconds: Int?,
-        fluidModel: AnalyticsFluidIntelligenceModel?,
-        tokensPerSecond: Double?,
         outcome: String
     ) {
         guard route == .normal else { return }
@@ -3967,10 +3882,6 @@ struct ContentView: View {
             ),
             source: "AppBenchmark"
         )
-        AnalyticsService.shared.recordBetaDictationPerformance(
-            fluidModel: fluidModel,
-            tokensPerSecond: tokensPerSecond
-        )
     }
 
     private func recordEmptyDictationPerformance(startedAt: TimeInterval, asrMs: Int?) {
@@ -3979,8 +3890,6 @@ struct ContentView: View {
             pipelineStartedAt: startedAt,
             transcriptionDurationMilliseconds: asrMs,
             aiProcessingDurationMilliseconds: nil,
-            fluidModel: nil,
-            tokensPerSecond: nil,
             outcome: self.asr.lastStopOutcome == .failed ? "asr_failed" : "empty"
         )
     }
@@ -5596,12 +5505,8 @@ struct ContentView: View {
                     await self.stopAndProcessTranscription(route: .historyOnly)
                 }
             } else {
-                let isOnboardingTryout = self.isOnboardingVoicePlaygroundStepActive
                 Task {
                     await self.asr.stopWithoutTranscription()
-                    if isOnboardingTryout {
-                        AnalyticsService.shared.recordOnboardingTryoutAttemptResult(outcome: .cancelled)
-                    }
                 }
                 if self.activeRecordingMode == .edit || self.isRecordingForRewrite {
                     self.rewriteModeService.clearState()
@@ -5732,28 +5637,6 @@ extension ContentView {
         DebugLogger.shared.debug(line, source: "ContentView")
     }
 
-    private func customPromptAnalyticsProperties(promptSource: String, overrideEmpty: Bool?) -> [String: Any] {
-        let providerID = SettingsStore.shared.selectedProviderID
-        let providerKey = self.providerKey(for: providerID)
-        let selectedModel = SettingsStore.shared.selectedModelByProvider[providerKey] ?? SettingsStore.shared.selectedModel ?? ""
-        let isCustomProvider = !ModelRepository.shared.isBuiltIn(providerID)
-        let providerName = isCustomProvider ? "Custom Provider" : ModelRepository.shared.displayName(for: providerID)
-
-        var properties: [String: Any] = [
-            "prompt_source": promptSource,
-            "provider_id": isCustomProvider ? "custom" : providerID,
-            "provider_name": providerName,
-            "provider_type": isCustomProvider ? "custom" : "built_in",
-        ]
-        if !selectedModel.isEmpty {
-            properties["model"] = isCustomProvider ? "custom" : selectedModel
-        }
-        if let overrideEmpty {
-            properties["override_empty"] = overrideEmpty
-        }
-        return properties
-    }
-
     private func isLocalEndpoint(_ urlString: String) -> Bool {
         ModelRepository.shared.isLocalEndpoint(urlString)
     }
@@ -5850,7 +5733,6 @@ extension ContentView {
     private func beginDictationRecording(
         for slot: SettingsStore.DictationShortcutSlot,
         mode: ActiveRecordingMode,
-        startMethod: AnalyticsOnboardingTryoutStartMethod = .hotkey,
         autoSend: Bool = false
     ) -> Task<Void, Never>? {
         guard self.canBeginDictationRecording() else { return nil }
@@ -5887,10 +5769,6 @@ extension ContentView {
         guard !self.asr.isRunningOrStarting else {
             self.appBench("asr_start_skipped reason=already_running_or_starting")
             return nil
-        }
-        let isOnboardingTryout = self.isOnboardingVoicePlaygroundStepActive && mode == .dictate
-        if isOnboardingTryout {
-            AnalyticsService.shared.recordOnboardingTryoutAttemptStarted(startMethod: startMethod)
         }
         self.advanceOverlayLifecycle()
         if self.asr.micStatus == .authorized {
@@ -5930,12 +5808,6 @@ extension ContentView {
                 }
                 self.cancelDictationContextCapture()
                 self.menuBarManager.hideRecordingOverlayImmediately(reason: "asr_start_failed")
-                if isOnboardingTryout {
-                    AnalyticsService.shared.recordOnboardingTryoutAttemptResult(
-                        outcome: .error,
-                        failureStage: .audioStart
-                    )
-                }
             }
             DebugLogger.shared.benchmark(
                 "APP_BENCH",
@@ -6614,7 +6486,6 @@ private extension ContentView {
 private final class MainToolbarActions {
     var toggleSidebar: () -> Void = {}
     var openStats: () -> Void = {}
-    var reportIssue: () -> Void = {}
 }
 
 private struct MainWindowToolbar: ToolbarContent {
@@ -6642,8 +6513,6 @@ private struct MainWindowToolbar: ToolbarContent {
         }
         self.blended {
             ToolbarItemGroup(placement: .primaryAction) {
-                UpdateAvailableToolbarButton()
-
                 if self.showsTodaySummary {
                     TodayStatsToolbarButton { self.actions.openStats() }
                         .buttonStyle(.automatic)
@@ -6651,16 +6520,6 @@ private struct MainWindowToolbar: ToolbarContent {
 
                 ThemePreferenceToolbarButton()
                     .buttonStyle(.automatic)
-
-                Button {
-                    self.actions.reportIssue()
-                } label: {
-                    Image(systemName: "ladybug.fill")
-                        .fluidToolbarIcon()
-                }
-                .buttonStyle(.automatic)
-                .help("Report an issue")
-                .accessibilityLabel("Report an issue")
             }
         }
         if let pageWithActions {
@@ -6702,28 +6561,6 @@ private struct ThemePreferenceToolbarButton: View {
         case .system: return .light
         case .light: return .dark
         case .dark: return .system
-        }
-    }
-}
-
-private struct UpdateAvailableToolbarButton: View {
-    @Environment(\.theme) private var theme
-    @ObservedObject private var updater = SimpleUpdater.shared
-
-    var body: some View {
-        if let version = self.updater.availableUpdateVersion {
-            Button {
-                self.updater.showAvailableUpdate()
-            } label: {
-                Image(systemName: "arrow.down.circle.fill")
-                    .fluidToolbarIcon()
-                    .foregroundStyle(self.theme.palette.accent)
-            }
-            .buttonStyle(.automatic)
-            .disabled(self.updater.isCheckingForUpdates || self.updater.isUpdateInProgress)
-            .help("Update available: \(version). View update.")
-            .accessibilityLabel("Update available: \(version)")
-            .accessibilityHint("View update details")
         }
     }
 }

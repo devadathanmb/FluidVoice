@@ -220,7 +220,7 @@ final class DashboardRecommendationsController: ObservableObject {
                         languageID: recommendation.languageID,
                         settings: self.settings,
                         reset: { self.asr.resetTranscriptionProvider() },
-                        prepare: { try await self.asr.ensureAsrReady(source: .settings) }
+                        prepare: { try await self.asr.ensureAsrReady() }
                     )
                 case .cleanup:
                     DashboardCleanupActivation.commit(modelID: recommendation.modelID, settings: self.settings, defaults: .standard)

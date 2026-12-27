@@ -16,14 +16,12 @@ enum SidebarItem: Hashable, CaseIterable {
     case customDictionary
     case stats
     case history
-    case changelog
-    case feedback
     case commandMode
     case rewriteMode
 
     static let prewarmedPages: [SidebarItem] = [
         .fileTranscription, .meetingTranscription,
-        .customDictionary, .stats, .history, .changelog, .commandMode,
+        .customDictionary, .stats, .history, .commandMode,
     ]
 
     /// Pages that already show today's words and time saved, so the toolbar doesn't repeat them.
@@ -40,8 +38,6 @@ enum SidebarItem: Hashable, CaseIterable {
         case .customDictionary: "Custom Dictionary"
         case .stats: "Stats"
         case .history: "History"
-        case .changelog: "Change logs"
-        case .feedback: "Feedback"
         case .commandMode: "Command Mode"
         case .rewriteMode: "Edit Mode"
         }

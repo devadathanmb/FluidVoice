@@ -1058,15 +1058,6 @@ final class MenuBarManager: NSObject, ObservableObject, NSMenuDelegate {
         self.microphoneMenuItem = microphoneMenuItem
         self.microphoneSubmenu = microphoneSubmenu
 
-        // Check for Updates
-        let updateItem = NSMenuItem(
-            title: "Check for Updates...",
-            action: #selector(checkForUpdates(_:)),
-            keyEquivalent: ""
-        )
-        updateItem.target = self
-        menu.addItem(updateItem)
-
         menu.addItem(.separator())
 
         let rollbackMenuItem = NSMenuItem(
@@ -1204,7 +1195,6 @@ final class MenuBarManager: NSObject, ObservableObject, NSMenuDelegate {
 
     func menuWillOpen(_ menu: NSMenu) {
         if menu === self.menu {
-            AnalyticsService.shared.recordAppActivity()
             self.updateMenuItemsText()
             self.refreshMicrophoneMenu()
         }
@@ -1316,12 +1306,6 @@ final class MenuBarManager: NSObject, ObservableObject, NSMenuDelegate {
         self.refreshMicrophoneMenu()
     }
 
-    @objc private func checkForUpdates(_ sender: Any?) {
-        DebugLogger.shared.info("🔎 Menu action: Check for Updates…", source: "MenuBarManager")
-
-        SimpleUpdater.shared.checkForUpdatesManually()
-    }
-
     @objc private func rollbackToPreviousVersion(_ sender: Any?) {
         let availableVersion = SimpleUpdater.shared.latestRollbackVersion() ?? ""
         guard !availableVersion.isEmpty else {
@@ -1329,11 +1313,8 @@ final class MenuBarManager: NSObject, ObservableObject, NSMenuDelegate {
             msg.messageText = "No rollback backup found"
             msg.informativeText = "No previous version backup is available on this device."
             msg.alertStyle = .informational
-            msg.addButton(withTitle: "Get Previous Builds")
-            msg.addButton(withTitle: "Cancel")
-            if msg.runModal() == .alertFirstButtonReturn {
-                self.openPreviousBuildPicker()
-            }
+            msg.addButton(withTitle: "OK")
+            msg.runModal()
             return
         }
 
@@ -1353,12 +1334,8 @@ final class MenuBarManager: NSObject, ObservableObject, NSMenuDelegate {
                 success.messageText = "Rollback Successful"
                 success.informativeText = "Rolled back to \(availableVersion). FluidVoice will relaunch shortly."
                 success.alertStyle = .informational
-                success.addButton(withTitle: "Report Bug")
                 success.addButton(withTitle: "OK")
-                let response = success.runModal()
-                if response == .alertFirstButtonReturn {
-                    self.openIssueReportingPage()
-                }
+                success.runModal()
             } catch {
                 let fail = NSAlert()
                 fail.messageText = "Rollback Failed"
@@ -1368,62 +1345,6 @@ final class MenuBarManager: NSObject, ObservableObject, NSMenuDelegate {
                 fail.runModal()
             }
         }
-    }
-
-    private func openIssueReportingPage() {
-        guard let url = URL(string: "https://github.com/altic-dev/Fluid-oss/issues/new/choose") else { return }
-        NSWorkspace.shared.open(url)
-    }
-
-    private func openPreviousBuildPicker() {
-        Task { @MainActor in
-            do {
-                let options = try await SimpleUpdater.shared.fetchRecentReleaseBuildOptions(
-                    owner: "altic-dev",
-                    repo: "Fluid-oss",
-                    limit: 3,
-                    includePrerelease: SettingsStore.shared.betaReleasesEnabled
-                )
-                self.presentPreviousBuildPicker(options)
-            } catch {
-                self.openAllReleasesPage()
-            }
-        }
-    }
-
-    private func presentPreviousBuildPicker(_ options: [SimpleUpdater.ReleaseBuildOption]) {
-        guard !options.isEmpty else {
-            self.openAllReleasesPage()
-            return
-        }
-
-        let picker = NSAlert()
-        picker.messageText = "Download Previous Build"
-        picker.informativeText = "Choose one of the latest release builds to install manually."
-        picker.alertStyle = .informational
-
-        for option in options {
-            picker.addButton(withTitle: option.version)
-        }
-        picker.addButton(withTitle: "All Releases")
-        picker.addButton(withTitle: "Cancel")
-
-        let response = picker.runModal()
-        let first = NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
-        let index = response.rawValue - first
-
-        if index >= 0, index < options.count {
-            NSWorkspace.shared.open(options[index].url)
-            return
-        }
-        if index == options.count {
-            self.openAllReleasesPage()
-        }
-    }
-
-    private func openAllReleasesPage() {
-        guard let url = URL(string: "https://github.com/altic-dev/Fluid-oss/releases") else { return }
-        NSWorkspace.shared.open(url)
     }
 
     @objc private func openMainWindow() {

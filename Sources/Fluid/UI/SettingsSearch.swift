@@ -21,8 +21,6 @@ enum SettingsSearchTarget: Hashable {
     case snowfall
     case summerSun
     case transcriptionSounds
-    case automaticUpdates
-    case analyticsPrivacy
 
     case dictation
     case shortcuts
@@ -89,13 +87,11 @@ enum SettingsSearchTarget: Hashable {
              .dockVisibility,
              .accentColor,
              .snowfall,
-             .summerSun,
-             .automaticUpdates:
+             .summerSun:
             return .general
 
         case .dictation,
              .transcriptionSounds,
-             .analyticsPrivacy,
              .microphonePermission,
              .copyToClipboard,
              .textInsertionMode,
@@ -275,19 +271,6 @@ enum SettingsSearchIndex {
             target: .transcriptionSounds,
             title: "Transcription Sounds",
             terms: ["recording sound cue volume independent mute start end audio"]
-        ),
-        .init(
-            target: .automaticUpdates,
-            title: "Automatic Updates",
-            terms: ["beta releases check for updates release notes rollback previous builds version popup pop-ups notifications update available"]
-        ),
-        .init(
-            target: .analyticsPrivacy,
-            title: "Share daily usage and detailed analytics",
-            terms: [
-                "Share Analytics", "Share daily usage", "Share detailed analytics", "Share Detailed Anonymous Analytics",
-                "Privacy what we collect telemetry data active use weekly opt out chip RAM hardware GeoIP approximate location",
-            ]
         ),
 
         .init(target: .dictation, title: "Dictation", terms: ["typing transcription keyboard preferences"]),

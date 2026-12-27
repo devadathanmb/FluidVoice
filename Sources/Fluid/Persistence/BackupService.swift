@@ -72,8 +72,6 @@ struct SettingsBackupPayload: Codable, Equatable {
     var showUpdatePopups: Bool? = nil
     let betaReleasesEnabled: Bool
     let enableDebugLogs: Bool
-    let shareAnonymousAnalytics: Bool
-    var shareDailyUsage: Bool? = nil
     let pressAndHoldMode: Bool
     let hotkeyMode: HotkeyActivationMode?
     var holdSpaceToMute: Bool? = nil

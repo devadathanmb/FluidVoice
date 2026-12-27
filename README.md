@@ -194,7 +194,7 @@ https://github.com/user-attachments/assets/c57ef6d5-f0a1-4a3f-a121-637533442c24
 - **Global Search** — find dictations, meeting transcripts, dictionary entries, cleanup styles, and settings from one place
 - **File Transcription** — turn saved audio files and voice notes into text locally
 - **Configurable Overlay** — choose from pill-shaped to large overlay sizes to show live preview, or keep it minimal. Everything is optional
-- **Everything is Optional** — AI enhancement, Fluid Intelligence, audio history, analytics, and beta builds are optional. The core dictation experience works out of the box with zero configuration beyond permissions and a hotkey
+- **Optional Extras** — AI enhancement, Fluid Intelligence, and audio history are optional. Local dictation works once you've installed a speech model and configured permissions and a hotkey.
 
 ---
 
@@ -336,20 +336,11 @@ xcodebuild test -project Fluid.xcodeproj -scheme Fluid -destination 'platform=ma
 
 ---
 
-## Privacy & Analytics
+## Privacy
 
-FluidVoice is **local-first**. Your voice, audio, and transcribed text never leave your machine unless you explicitly opt in to a cloud AI provider.
+The freedom fork does not send usage analytics, upload feedback, or check for upstream app updates. It does not fetch the speech-model catalog just because the app launches or a settings page opens.
 
-### Analytics
-
-In **Settings → Dictation → Privacy**, you can control two reports sent to PostHog. Both are on by default. Turn off both to stop all analytics.
-
-- **Share daily usage** helps us count daily users. One ping tells us which days you use FluidVoice. We use the same random ID across days to count each installation once per week.
-- **Share detailed analytics** sends a separate installation ID, app version, platform, feature and model usage, setup progress, model downloads, text insertion speed and hardware details. Beta builds also share performance stats and macOS version.
-
-Turning off either switch clears its unsent reports and local ID. Turning it back on creates a new ID.
-
-Analytics never include audio, transcripts, prompts, AI responses, commands or clipboard contents.
+Model setup and downloads can still contact model hosts, including ALTIC for its hosted speech models. Local transcription and local cleanup use installed models; when you configure a remote AI provider, features using that provider send their inputs to it.
 
 ---
 

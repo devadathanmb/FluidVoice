@@ -319,50 +319,25 @@ final class SettingsNavigationStateTests: XCTestCase {
         ).contains { $0.target == .bottomOffset })
     }
 
-    func testAnalyticsToggleWaitsForConfirmationAndEnablesImmediately() {
-        var writes: [Bool] = []
-        var sharing = true
-        var confirming: AnalyticsReport?
-        let toggle = SettingsView.analyticsToggleBinding(
-            for: .daily,
-            sharing: Binding(get: { sharing }, set: { sharing = $0; writes.append($0) }),
-            confirmingOptOut: Binding(get: { confirming }, set: { confirming = $0 })
-        )
-
-        toggle.wrappedValue = false
-        XCTAssertEqual(confirming, .daily)
-        XCTAssertTrue(toggle.wrappedValue)
-        toggle.wrappedValue = false
-        toggle.wrappedValue = true
-        confirming = nil
-        XCTAssertTrue(toggle.wrappedValue)
-        XCTAssertTrue(writes.isEmpty)
-
-        sharing = false
-        toggle.wrappedValue = true
-        XCTAssertTrue(sharing)
-        XCTAssertNil(confirming)
-        XCTAssertEqual(writes, [true])
+    func testTelemetryAndUpdateControlsAreNotSearchable() {
+        for query in ["Share daily usage", "Share detailed analytics", "Automatic updates"] {
+            let titles = SettingsSearchIndex.results(for: query).map { SettingsSearchIndex.title(for: $0.target) }
+            XCTAssertFalse(titles.contains { $0.caseInsensitiveCompare(query) == .orderedSame }, query)
+        }
     }
 
-    func testAnalyticsPrivacyIsSearchableRegardlessOfAccessibilityPermission() {
-        for granted in [false, true] {
-            let availability = SettingsSearchAvailability(
-                microphoneAuthorized: false,
-                accessibilityEnabled: granted,
-                savesTranscriptionHistory: false,
-                savesAudioWithTranscriptionHistory: false,
-                overlayAtBottom: false,
-                privateAIAvailable: false,
-                seasonalTheme: nil
-            )
-            for query in ["Share daily usage", "Share Analytics", "Share Detailed Analytics", "detailed anonymous analytics", "GeoIP", "RAM", "approximate location"] {
-                XCTAssertTrue(
-                    SettingsSearchIndex.results(for: query, availability: availability)
-                        .contains { $0.target == .analyticsPrivacy },
-                    query
-                )
-            }
+    func testAppBundleHasNoAnalyticsConfiguration() {
+        XCTAssertNil(Bundle.main.object(forInfoDictionaryKey: "POSTHOG_API_KEY"))
+        XCTAssertNil(Bundle.main.object(forInfoDictionaryKey: "POSTHOG_HOST"))
+    }
+
+    @MainActor
+    func testSharedUpdaterCannotFetchUpstreamReleaseNotes() async {
+        do {
+            _ = try await SimpleUpdater.shared.fetchRecentReleaseNotes(owner: "altic-dev", repo: "Fluid-oss")
+            XCTFail("The fork's updater must not fetch upstream releases")
+        } catch {
+            XCTAssertEqual((error as? URLError)?.code, .unsupportedURL)
         }
     }
 

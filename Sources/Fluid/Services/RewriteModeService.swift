@@ -102,10 +102,6 @@ final class RewriteModeService: ObservableObject {
 
         let startTime = Date()
         self.lastErrorMessage = nil
-        AnalyticsService.shared.recordUsage(
-            mode: .edit,
-            aiModel: SettingsStore.shared.analyticsAIModelDescriptor(for: .edit)
-        )
         self.appendDiagnosticLog(
             "processRewriteRequest start | promptChars=\(prompt.count) | hadOriginal=\(!self.originalText.isEmpty) | contextChars=\(self.selectedContextText.count)"
         )

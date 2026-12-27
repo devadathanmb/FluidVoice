@@ -46,7 +46,6 @@ struct YearReviewView: View {
 
     private func start() {
         self.playingYear = self.review.period.year
-        AnalyticsService.shared.recordReview(.played(.stats))
         YearReviewInvitation.shared.consume(year: self.review.period.year)
     }
 
@@ -145,7 +144,6 @@ private struct ReviewPlayer: View {
     let close: () -> Void
     @State private var selection = ReviewScene.Kind.privacy
     @State private var extras: ReviewExtras?
-    @State private var finished = false
 
     var body: some View {
         ZStack {
@@ -167,14 +165,6 @@ private struct ReviewPlayer: View {
         .onReceive(FileTranscriptionHistoryStore.shared.$entries.dropFirst().receive(on: DispatchQueue.main)) { _ in self.reload() }
         .onReceive(self.meetingHistory.$sessions.dropFirst().receive(on: DispatchQueue.main)) { _ in self.reload() }
         .onChange(of: self.review) { _, _ in self.reload() }
-        .onChange(of: self.selection) { _, slide in
-            guard slide == .finale, !self.finished else { return }
-            self.finished = true
-            AnalyticsService.shared.recordReview(.finished)
-        }
-        .onDisappear {
-            if self.extras != nil { AnalyticsService.shared.recordReview(.closed(self.selection)) }
-        }
     }
 
     private func loadExtras() {
@@ -373,7 +363,6 @@ private struct ReviewStage: View {
 
     private func share() {
         self.export = self.slide
-        AnalyticsService.shared.recordReview(.shareOpened(self.slide.scene.id))
     }
 
     private func toggle() {

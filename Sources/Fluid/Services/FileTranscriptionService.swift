@@ -307,11 +307,6 @@ final class FileTranscriptionService: ObservableObject {
                     .fileNotSupported("Format .\(fileExtension) not supported. \(Self.supportedFormatsDescription)")
             }
 
-            AnalyticsService.shared.recordUsage(
-                mode: .meeting,
-                transcriptionModel: SettingsStore.shared.selectedSpeechModel.analyticsDescriptor
-            )
-
             // Get audio duration for progress display
             self.currentStatus = "Analyzing audio file..."
             self.progress = 0.2

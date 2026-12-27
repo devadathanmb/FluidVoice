@@ -12,6 +12,11 @@
 - AI post-processing failure delivers the raw transcript (typed when possible, always copied to the clipboard), posts a notification, and closes the overlay. Never leave an AI-failure card in the dictation overlay.
 - Without AX, completed dictation uses clipboard-only delivery, not a failed paste attempt or an Accessibility warning. Keep sandbox/history-only output free of clipboard side effects, and do not arm Spoken Send or per-shortcut Auto-send without AX.
 
+## Network Privacy
+
+- Do not add telemetry, feedback uploads, or upstream app update checks to the fork. Keep diagnostics and usage statistics local; preserve offline rollback.
+- App launch, onboarding page appearance, and speech-model settings may read the cached speech-model catalog but must not fetch it. Explicit model setup and downloads may contact model hosts, including ALTIC for speech models. Configured remote AI providers remain supported.
+
 ## Local AI Post-Processing
 
 - `Sources/Fluid/Services/LocalAI/` implements upstream's private provider seam (`PrivateAIProviderBridge`, compiled with `PRIVATE_AI_PROVIDER` on the app target only). Keep local AI changes inside that seam so release merges stay clean.
