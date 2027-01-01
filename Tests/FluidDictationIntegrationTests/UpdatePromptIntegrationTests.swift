@@ -109,6 +109,17 @@ final class UpdatePromptIntegrationTests: XCTestCase {
         )
     }
 
+    func testReopenUsesMenuActionEvenWithOnlyOverlayWindowsVisible() {
+        let delegate = AppDelegate()
+        XCTAssertTrue(delegate.applicationShouldHandleReopen(NSApp, hasVisibleWindows: false))
+        var opens = 0
+        delegate.reopenMainWindow = { opens += 1 }
+        for visible in [false, true] {
+            XCTAssertFalse(delegate.applicationShouldHandleReopen(NSApp, hasVisibleWindows: visible))
+        }
+        XCTAssertEqual(opens, 2)
+    }
+
     func testMainWindowIsRecognizedWhateverPageTitleItShows() {
         func window(title: String, identifier: String?, style: NSWindow.StyleMask = [.titled]) -> NSWindow {
             let window = NSWindow(contentRect: .zero, styleMask: style, backing: .buffered, defer: true)

@@ -37,6 +37,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     private var didRequestMainWindowReopen = false
     private var shouldSuppressNextReopenActivation = false
     private var wasLaunchedAsLoginItem = false
+    var reopenMainWindow: (() -> Void)?
 
     var shouldPresentStartupMicrophoneNotice: Bool {
         !self.wasLaunchedAsLoginItem || SettingsStore.shared.showMainWindowAtLoginLaunch
@@ -233,12 +234,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
             return true
         }
 
-        // LaunchServices can restore the bundle's regular activation policy when
-        // reopening a running app, so reapply the user's Dock preference first.
-        SettingsStore.shared.applyDockVisibilityPolicy()
-        sender.activate(ignoringOtherApps: true)
-
-        return !self.bringMainWindowToFrontIfPresent()
+        // Before the first scene appears, let SwiftUI create it. Once bootstrapped,
+        // the menu action can also recreate a closed window in accessory mode.
+        guard let reopenMainWindow else { return true }
+        self.didRevealMainWindowOnLaunch = true
+        reopenMainWindow()
+        self.applyMainWindowRestorability()
+        return false
     }
 
     func applicationDidResignActive(_ notification: Notification) {

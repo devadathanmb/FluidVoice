@@ -1347,7 +1347,7 @@ final class MenuBarManager: NSObject, ObservableObject, NSMenuDelegate {
         }
     }
 
-    @objc private func openMainWindow() {
+    @objc func openMainWindow() {
         // First, unhide the app if it's hidden
         if NSApp.isHidden {
             NSApp.unhide(nil)

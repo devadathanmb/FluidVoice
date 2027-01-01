@@ -5882,10 +5882,6 @@ extension ContentView {
         self.asr.micStatus == .authorized
     }
 
-    private var onboardingAccessibilityReady: Bool {
-        self.accessibilityEnabled
-    }
-
     private var onboardingAIReady: Bool {
         self.settings.onboardingAISkipped || DictationAIPostProcessingGate.isOnboardingChoiceConfigured()
     }
@@ -5909,7 +5905,12 @@ extension ContentView {
 
 extension ContentView {
     func completeOnboardingIfPossible(selecting target: SidebarItem? = nil) {
-        let missingRequirements = self.missingOnboardingCompletionRequirements()
+        let missingRequirements = Self.missingOnboardingCompletionRequirements(
+            voiceModelReady: self.onboardingVoiceModelReady,
+            microphoneReady: self.onboardingMicrophoneReady,
+            aiReady: self.onboardingAIReady,
+            playgroundReady: self.onboardingPlaygroundReady
+        )
         guard missingRequirements.isEmpty else {
             self.presentOnboardingCompletionBlocked(missingRequirements)
             return
@@ -5923,22 +5924,24 @@ extension ContentView {
         self.navigateToApp(target ?? .welcome)
     }
 
-    private func missingOnboardingCompletionRequirements() -> [String] {
+    static func missingOnboardingCompletionRequirements(
+        voiceModelReady: Bool,
+        microphoneReady: Bool,
+        aiReady: Bool,
+        playgroundReady: Bool
+    ) -> [String] {
         var missing: [String] = []
 
-        if !self.onboardingVoiceModelReady {
+        if !voiceModelReady {
             missing.append("voice model")
         }
-        if !self.onboardingMicrophoneReady {
+        if !microphoneReady {
             missing.append("microphone access")
         }
-        if !self.onboardingAccessibilityReady {
-            missing.append("Accessibility access")
-        }
-        if !self.onboardingAIReady {
+        if !aiReady {
             missing.append("AI choice")
         }
-        if !self.onboardingPlaygroundReady {
+        if !playgroundReady {
             missing.append("test or skip")
         }
 

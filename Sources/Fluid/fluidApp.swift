@@ -51,6 +51,9 @@ struct FluidApp: App {
     private var applicationContent: some View {
         AdaptiveAppTheme(accent: self.settings.accentColor) {
             ContentView()
+                .onAppear {
+                    self.appDelegate.reopenMainWindow = self.menuBarManager.openMainWindow
+                }
                 .environmentObject(self.menuBarManager)
                 // Resolve the singleton only when the normal application content branch is built.
                 // The DEBUG C2 autorun branch returns Color.clear before this view is evaluated.

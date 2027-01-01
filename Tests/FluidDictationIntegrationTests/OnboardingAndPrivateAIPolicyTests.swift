@@ -330,6 +330,16 @@ final class OnboardingAndPrivateAIPolicyTests: XCTestCase {
         XCTAssertEqual(practice.index, 2)
     }
 
+    @MainActor
+    func testOnboardingCanFinishWithoutAccessibility() {
+        XCTAssertEqual(ContentView.missingOnboardingCompletionRequirements(
+            voiceModelReady: true, microphoneReady: true, aiReady: true, playgroundReady: true
+        ), [])
+        XCTAssertEqual(ContentView.missingOnboardingCompletionRequirements(
+            voiceModelReady: false, microphoneReady: false, aiReady: false, playgroundReady: false
+        ), ["voice model", "microphone access", "AI choice", "test or skip"])
+    }
+
     func testOnboardingDictationOutputPolicyMatrix() {
         for active in [false, true] {
             for dictation in [false, true] {
