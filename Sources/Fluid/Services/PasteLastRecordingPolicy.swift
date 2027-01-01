@@ -11,7 +11,8 @@ enum PasteLastRecordingPolicy {
         case skip
     }
 
-    static func decision(trigger: Trigger, isRecording: Bool, isStopInFlight: Bool) -> Decision {
+    static func decision(trigger: Trigger, isRecording: Bool, isStopInFlight: Bool, accessibilityTrusted: Bool) -> Decision {
+        guard accessibilityTrusted else { return .skip }
         // A normal stop already owns the recording and will deliver its transcript,
         // so inserting too would paste twice.
         guard !isStopInFlight else { return .skip }

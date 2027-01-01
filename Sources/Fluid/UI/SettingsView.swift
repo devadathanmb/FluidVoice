@@ -920,7 +920,9 @@ struct SettingsView: View {
             self.shortcutsSection(
                 title: "Dictation",
                 hint: "Hold or tap a key to dictate",
-                footnote: "Auto-send presses your send key after your text is inserted."
+                footnote: self.accessibilityEnabled
+                    ? "Auto-send presses your send key after your text is inserted."
+                    : "Use a keyboard shortcut with Command, Option, Control or Shift. Auto-send requires Accessibility."
             ) {
                 self.dictationShortcutRows
             }
@@ -1078,7 +1080,7 @@ struct SettingsView: View {
         self.shortcutsRowDivider
         self.actionShortcutRow(
             title: "Paste Last Transcription",
-            description: "Insert your last dictation again",
+            description: self.accessibilityEnabled ? "Insert your last dictation again" : "Requires Accessibility. Use Copy Last from the menu bar instead.",
             shortcut: self.pasteLastTranscriptionShortcutEnabled ? self.pasteLastTranscriptionShortcut : nil,
             target: .pasteLast,
             onClear: {
@@ -1086,6 +1088,7 @@ struct SettingsView: View {
                 self.pasteLastTranscriptionShortcutEnabled = false
             }
         )
+        .disabled(!self.accessibilityEnabled)
         .settingsSearchTarget(.pasteLastTranscriptionShortcut)
         self.shortcutsRowDivider
         self.actionShortcutRow(
@@ -1209,12 +1212,12 @@ struct SettingsView: View {
 
     private func autoSendToggle(for shortcut: HotkeyShortcut) -> some View {
         Toggle("Auto-send", isOn: Binding(
-            get: { self.settings.autoSendEnabled(for: shortcut) },
+            get: { self.accessibilityEnabled && self.settings.autoSendEnabled(for: shortcut) },
             set: { self.settings.setAutoSendEnabled($0, for: shortcut) }
         ))
         .fluidSettingsSwitch()
         .fixedSize()
-        .disabled(self.isRecordingAnyShortcut)
+        .disabled(self.isRecordingAnyShortcut || !self.accessibilityEnabled)
         .accessibilityLabel("Auto-send for \(shortcut.displayString)")
         .help("Insert dictation, then press your send key after 1 second. Press Escape to cancel sending.")
     }
@@ -1703,10 +1706,13 @@ private extension SettingsView {
 
             self.shortcutsSettingRow(
                 title: "Hold Space to Mute",
-                description: "Hold Space to mute, release to resume. A quick tap types a space. Other Space shortcuts take priority."
+                description: self.accessibilityEnabled
+                    ? "Hold Space to mute, release to resume. A quick tap types a space. Other Space shortcuts take priority."
+                    : "Requires Accessibility to detect Space while recording."
             ) {
                 self.shortcutsSwitch(isOn: self.$settings.holdSpaceToMute, label: "Hold Space to Mute")
             }
+            .disabled(!self.accessibilityEnabled)
             .settingsSearchTarget(.holdSpaceToMute)
 
             self.shortcutsRowDivider
@@ -1733,18 +1739,18 @@ private extension SettingsView {
 
                 self.shortcutsSettingRow(
                     title: "Spoken Send",
-                    description: "Say the phrase and pause. It stops and sends by itself."
+                    description: self.accessibilityEnabled ? "Say the phrase and pause. It stops and sends by itself." : "Sending to another app requires Accessibility."
                 ) {
                     self.shortcutsSwitch(
                         isOn: Binding(
-                            get: { self.settings.spokenSendEnabled },
+                            get: { self.accessibilityEnabled && self.settings.spokenSendEnabled },
                             set: { self.settings.spokenSendEnabled = $0 }
                         ),
                         label: "Spoken Send"
                     )
                 }
 
-                if self.settings.spokenSendEnabled {
+                if self.accessibilityEnabled, self.settings.spokenSendEnabled {
                     self.shortcutsRowDivider
                         .padding(.leading, Self.shortcutsSubRowIndent)
 
@@ -1785,6 +1791,7 @@ private extension SettingsView {
                     }
                 }
             }
+            .disabled(!self.accessibilityEnabled)
             .settingsSearchTarget(.spokenSend)
         }
     }
@@ -2145,7 +2152,7 @@ private extension SettingsView {
         FluidSettingsGroup(title: "Typing") {
             FluidSettingsRow(
                 title: "Text Insertion Mode",
-                description: SettingsStore.shared.textInsertionMode.description
+                description: self.accessibilityEnabled ? SettingsStore.shared.textInsertionMode.description : "Typing into other apps requires Accessibility."
             ) {
                 FluidDropdownPicker("Text insertion", selectedTitle: SettingsStore.shared.textInsertionMode.displayName, selection: Binding(
                     get: { SettingsStore.shared.textInsertionMode },
@@ -2159,13 +2166,17 @@ private extension SettingsView {
                 .fixedSize(horizontal: true, vertical: false)
                 .frame(minWidth: 170, alignment: .trailing)
             }
+            .disabled(!self.accessibilityEnabled)
             .settingsSearchTarget(.textInsertionMode)
 
             self.switchRow(
                 title: "Copy to Clipboard",
-                description: "Copy transcribed text to the clipboard too, as a backup.",
-                isOn: self.$copyToClipboard
+                description: self.accessibilityEnabled
+                    ? "Copy transcribed text to the clipboard too, as a backup."
+                    : "Clipboard-only mode: dictation replaces your clipboard. Press ⌘V to paste. Your backup preference is saved for when Accessibility is enabled.",
+                isOn: self.accessibilityEnabled ? self.$copyToClipboard : .constant(true)
             )
+            .disabled(!self.accessibilityEnabled)
             .onChange(of: self.copyToClipboard) { _, newValue in
                 SettingsStore.shared.copyTranscriptionToClipboard = newValue
             }
@@ -2440,12 +2451,12 @@ private struct ShortcutListenerStatusRow: View {
         switch self.manager.listenerStatus {
         case .ready:
             // Partial registration is only possible on the Carbon fallback.
-            if case let .keyboardShortcutsActive(_, _, issues) = self.manager.availability, !issues.isEmpty {
+            if case let .keyboardShortcutsActive(_, _, issues) = self.manager.availability {
                 FluidSettingsRow(
                     title: self.manager.availability.arePrimaryShortcutsActive
-                        ? "Some shortcuts are unavailable"
+                        ? "Carbon hotkey fallback"
                         : "Your dictation shortcut is unavailable",
-                    description: issues.joined(separator: "\n")
+                    description: (self.manager.activeCarbonShortcuts + issues).joined(separator: "\n")
                 ) { EmptyView() }
             }
         case .starting:

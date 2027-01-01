@@ -1071,7 +1071,7 @@ struct OnboardingFlowView: View {
                                 }
 
                                 if !self.isAccessibilityReady {
-                                    Text("You can continue without Accessibility. Registered keyboard chords still work globally, but FluidVoice cannot type or paste into other apps.")
+                                    Text("Clipboard-only mode: after setup, dictation replaces your clipboard. Press ⌘V to paste. Use a keyboard shortcut with Command, Option, Control or Shift.")
                                         .font(.fluidSystem(size: 12, weight: .medium))
                                         .foregroundStyle(Color.white.opacity(0.42))
                                         .padding(.top, 2)

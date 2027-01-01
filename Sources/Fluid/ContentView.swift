@@ -99,6 +99,13 @@ enum ShortcutRecordingTarget: Hashable {
     case dictationPrompt(String)
     case newPrompt
 
+    func recordingRestriction(for shortcut: HotkeyShortcut, accessibilityTrusted: Bool) -> String? {
+        guard !accessibilityTrusted else { return nil }
+        if self == .pasteLast { return "Paste Last Transcription requires Accessibility." }
+        if self == .cancel, shortcut.carbonCancelHotKeyRegistrationMode == .whileRecording { return nil }
+        return shortcut.carbonIneligibilityReason?.rawValue
+    }
+
     var title: String {
         switch self {
         case .primaryDictation:
@@ -995,7 +1002,7 @@ struct ContentView: View {
         DebugLogger.shared.debug("NSEvent monitor: Recording new shortcut: \(newShortcut.displayString)", source: "ContentView")
 
         if let recordingTarget,
-           let conflictMessage = self.shortcutConflictMessage(for: newShortcut, target: recordingTarget)
+           let conflictMessage = self.shortcutRecordingError(for: newShortcut, target: recordingTarget)
         {
             self.shortcutRecordingMessage = conflictMessage
             self.resetPendingShortcutState()
@@ -1034,7 +1041,7 @@ struct ContentView: View {
         }
 
         if let recordingTarget,
-           let conflictMessage = self.shortcutConflictMessage(for: newShortcut, target: recordingTarget)
+           let conflictMessage = self.shortcutRecordingError(for: newShortcut, target: recordingTarget)
         {
             self.shortcutRecordingMessage = conflictMessage
             self.resetPendingShortcutState()
@@ -1075,7 +1082,7 @@ struct ContentView: View {
                 DebugLogger.shared.debug("NSEvent monitor: Recording modifier-only shortcut: \(newShortcut.displayString)", source: "ContentView")
 
                 if let recordingTarget,
-                   let conflictMessage = self.shortcutConflictMessage(for: newShortcut, target: recordingTarget)
+                   let conflictMessage = self.shortcutRecordingError(for: newShortcut, target: recordingTarget)
                 {
                     self.shortcutRecordingMessage = conflictMessage
                     self.resetPendingShortcutState()
@@ -1284,6 +1291,11 @@ struct ContentView: View {
         self.pendingModifierFlags = []
         self.pendingModifierKeyCode = nil
         self.pendingModifierOnly = false
+    }
+
+    private func shortcutRecordingError(for shortcut: HotkeyShortcut, target: ShortcutRecordingTarget) -> String? {
+        target.recordingRestriction(for: shortcut, accessibilityTrusted: AXIsProcessTrusted())
+            ?? self.shortcutConflictMessage(for: shortcut, target: target)
     }
 
     func shortcutConflictMessage(for shortcut: HotkeyShortcut, target: ShortcutRecordingTarget) -> String? {
@@ -3659,7 +3671,9 @@ struct ContentView: View {
         }
 
         if !shouldTypeExternally {
-            await PasteDeliveryCoordinator.shared.copyBackup(finalText, enabled: shouldCopyToClipboard, isOutputValid: { self.cancelledOutputLifecycleID != expectedOverlayLifecycleID })
+            await self.copyDictation(finalText, policy: deliveryPolicy) {
+                self.cancelledOutputLifecycleID != expectedOverlayLifecycleID
+            }
             persistCompletedDictationSideEffects()
         }
 
@@ -3892,6 +3906,17 @@ struct ContentView: View {
             aiProcessingDurationMilliseconds: nil,
             outcome: self.asr.lastStopOutcome == .failed ? "asr_failed" : "empty"
         )
+    }
+
+    private func copyDictation(
+        _ text: String,
+        policy: DictationTextDeliveryPolicy,
+        isOutputValid: @escaping @MainActor () -> Bool = { true }
+    ) async {
+        let copied = await PasteDeliveryCoordinator.shared.copyBackup(text, enabled: policy.shouldCopyToClipboard, isOutputValid: isOutputValid)
+        if copied, policy.isClipboardOnly, isOutputValid() {
+            self.menuBarManager.showClipboardConfirmation()
+        }
     }
 
     private func hideOverlayAfterOutput() {
@@ -4272,7 +4297,8 @@ struct ContentView: View {
             switch PasteLastRecordingPolicy.decision(
                 trigger: trigger,
                 isRecording: self.asr.isRunningOrStarting,
-                isStopInFlight: self.processingDictationLifecycleID != nil
+                isStopInFlight: self.processingDictationLifecycleID != nil,
+                accessibilityTrusted: AXIsProcessTrusted()
             ) {
             case .insert:
                 break
@@ -4310,7 +4336,7 @@ struct ContentView: View {
                     return
                 }
             case .skip:
-                DebugLogger.shared.info("Actions: Paste skipped - recording active or being processed", source: "ContentView")
+                DebugLogger.shared.info("Actions: Paste skipped by recording or Accessibility policy", source: "ContentView")
                 return
             }
 
@@ -4517,7 +4543,7 @@ struct ContentView: View {
                 self.showTextDeliveryFailure(failure, transcript: finalText)
             }
         } else {
-            await PasteDeliveryCoordinator.shared.copyBackup(finalText, enabled: deliveryPolicy.shouldCopyToClipboard)
+            await self.copyDictation(finalText, policy: deliveryPolicy)
         }
     }
 
@@ -4643,7 +4669,7 @@ struct ContentView: View {
             aiFailed: aiFallbackReason != nil
         )
         let shouldKeepBackup = deliveryPolicy.shouldCopyToClipboard
-        if shouldKeepBackup {
+        if shouldKeepBackup, deliveryPolicy.shouldTypeExternally {
             ClipboardService.copyToClipboard(finalText)
         }
         let shouldTypeExternally = deliveryPolicy.shouldTypeExternally
@@ -4665,7 +4691,7 @@ struct ContentView: View {
                 return
             }
         } else {
-            await PasteDeliveryCoordinator.shared.copyBackup(finalText, enabled: shouldKeepBackup)
+            await self.copyDictation(finalText, policy: deliveryPolicy)
         }
 
         NotchOverlayManager.shared.updateTranscriptionText("")

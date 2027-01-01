@@ -662,6 +662,7 @@ final class CleanupModesTests: XCTestCase {
 
     /// Splash and Ripple's current releases bring email writing; it only counts once the update installs it.
     func testEmailComesWithTheLatestSplashAndRippleReleases() throws {
+        try XCTSkipIf(PrivateAIProviderFeature.shared is LocalCleanupFeature, "Requires the upstream model catalog")
         guard PrivateAIProviderFeature.shared.isAvailable else { throw XCTSkip("Needs Fluid Intelligence") }
         let provider = PrivateAIProviderRegistry.integration
         for id in ["fluid-1.1-splash", "fluid-1.1-ripple"] {

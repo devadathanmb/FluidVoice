@@ -35,7 +35,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
 
     private var didRevealMainWindowOnLaunch = false
     private var didRequestMainWindowReopen = false
-    private var shouldSuppressNextReopenActivation = false
+    private static let silentLoginKeyword: AEKeyword = 0x46564c47 // FVLG
     private var wasLaunchedAsLoginItem = false
     var reopenMainWindow: (() -> Void)?
 
@@ -229,15 +229,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         // LaunchServices can restore the bundle's regular activation policy when
         // reopening a running app, even when activation is suppressed.
         SettingsStore.shared.applyDockVisibilityPolicy()
-        if self.shouldSuppressNextReopenActivation {
-            self.shouldSuppressNextReopenActivation = false
+        if Self.isSilentLoginReopen(NSAppleEventManager.shared().currentAppleEvent) {
             return true
         }
 
         // Before the first scene appears, let SwiftUI create it. Once bootstrapped,
         // the menu action can also recreate a closed window in accessory mode.
-        guard let reopenMainWindow else { return true }
         self.didRevealMainWindowOnLaunch = true
+        guard let reopenMainWindow else { return true }
         reopenMainWindow()
         self.applyMainWindowRestorability()
         return false
@@ -399,6 +398,23 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         return true
     }
 
+    static func silentLoginReopenEvent() -> NSAppleEventDescriptor {
+        let event = NSAppleEventDescriptor(
+            eventClass: AEEventClass(kCoreEventClass),
+            eventID: AEEventID(kAEReopenApplication),
+            targetDescriptor: NSAppleEventDescriptor.currentProcess(),
+            returnID: AEReturnID(kAutoGenerateReturnID),
+            transactionID: AETransactionID(kAnyTransactionID)
+        )
+        event.setParam(NSAppleEventDescriptor(boolean: true), forKeyword: self.silentLoginKeyword)
+        return event
+    }
+
+    static func isSilentLoginReopen(_ event: NSAppleEventDescriptor?) -> Bool {
+        event?.eventID == AEEventID(kAEReopenApplication) &&
+            event?.paramDescriptor(forKeyword: self.silentLoginKeyword)?.booleanValue == true
+    }
+
     private func requestMainWindowReopenIfNeeded(activate: Bool = true) {
         guard !self.didRequestMainWindowReopen else { return }
         self.didRequestMainWindowReopen = true
@@ -406,10 +422,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = activate
         if !activate {
-            self.shouldSuppressNextReopenActivation = true
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
-                self?.shouldSuppressNextReopenActivation = false
-            }
+            // Only our bootstrap event should stay silent, even during a slow login.
+            configuration.appleEvent = Self.silentLoginReopenEvent()
         }
 
         DebugLogger.shared.info("Requesting LaunchServices reopen to create SwiftUI main window", source: "AppDelegate")

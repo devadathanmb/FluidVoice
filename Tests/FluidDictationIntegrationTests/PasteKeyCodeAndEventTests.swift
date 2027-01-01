@@ -143,9 +143,17 @@ final class PasteKeyCodeAndEventTests: XCTestCase {
             let decision = PasteLastRecordingPolicy.decision(
                 trigger: testCase.trigger,
                 isRecording: testCase.isRecording,
-                isStopInFlight: testCase.isStopInFlight
+                isStopInFlight: testCase.isStopInFlight,
+                accessibilityTrusted: true
             )
             XCTAssertEqual(decision, testCase.expected, testCase.name)
+            let withoutAccessibility = PasteLastRecordingPolicy.decision(
+                trigger: testCase.trigger,
+                isRecording: testCase.isRecording,
+                isStopInFlight: testCase.isStopInFlight,
+                accessibilityTrusted: false
+            )
+            XCTAssertEqual(withoutAccessibility, .skip, "No insertion or discard without Accessibility: \(testCase.name)")
         }
     }
 }

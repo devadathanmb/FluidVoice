@@ -339,6 +339,7 @@ final class GlobalHotkeyManager: NSObject, ObservableObject {
     enum ListenerStatus { case starting, ready, unavailable }
 
     @Published private(set) var listenerStatus: ListenerStatus = .starting
+    private(set) var activeCarbonShortcuts: [String] = []
     private var shortcutEditor: (id: UUID, handle: (NSEvent) -> NSEvent?)?
     private var isEditingShortcut: Bool {
         self.shortcutEditor != nil || (self.isShortcutCaptureActiveProvider?() ?? false)
@@ -2329,6 +2330,7 @@ extension GlobalHotkeyManager {
         let plan = CarbonHotKeyRegistrationPlan(candidates: candidates)
 
         var issues = plan.issues
+        self.activeCarbonShortcuts = []
         var primaryRegisteredCount = 0
         for registration in plan.registrations {
             var hotKeyRef: EventHotKeyRef?
@@ -2344,6 +2346,7 @@ extension GlobalHotkeyManager {
             if status == noErr, let hotKeyRef {
                 self.carbonHotKeys.append(hotKeyRef)
                 self.trackCarbonRegistration(registration)
+                self.activeCarbonShortcuts.append("Active: \(registration.label) (\(registration.shortcut.displayString))")
                 if registration.action.isPrimary {
                     primaryRegisteredCount += 1
                 }
@@ -2358,7 +2361,7 @@ extension GlobalHotkeyManager {
         self.updateTransientCarbonCancelHotKey(isRecording: self.asrService.isRunning)
         let registeredCount = self.carbonHotKeys.count + (self.transientCarbonCancelHotKey == nil ? 0 : 1)
         if registeredCount == 0 {
-            let reason = issues.first ?? "Configure a keyboard shortcut containing Command, Option, Control, or Shift."
+            let reason = issues.isEmpty ? "Configure a keyboard shortcut containing Command, Option, Control, or Shift." : issues.joined(separator: "\n")
             // A failed registration must not leave a newer handler in front of
             // another window's working manager on Carbon's handler chain.
             self.cleanupCarbonHotKeys()

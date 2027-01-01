@@ -276,6 +276,7 @@ final class ModelPickerTests: XCTestCase {
     }
 
     func testOnlySplash12CarriesTheNewLabelInTheCleanupCatalog() throws {
+        try XCTSkipIf(PrivateAIProviderFeature.shared is LocalCleanupFeature, "Requires the upstream model catalog")
         guard PrivateAIProviderFeature.shared.isAvailable else { throw XCTSkip("Needs Fluid Intelligence") }
         let preview = try XCTUnwrap(PrivateAIModelRegistry.model(id: "fluid-1.2-splash"))
         XCTAssertEqual(preview.cleanupPickerBadges, ["New", "Experimental"])

@@ -6,6 +6,7 @@
 //
 
 import AppKit
+import ApplicationServices
 import Combine
 import QuartzCore
 import SwiftUI
@@ -2055,7 +2056,7 @@ private struct BottomOverlayActionsMenuView: View {
     }
 
     private var canPasteLast: Bool {
-        self.canCopyLast
+        self.canCopyLast && AXIsProcessTrusted()
     }
 
     private var canUndoLastAI: Bool {

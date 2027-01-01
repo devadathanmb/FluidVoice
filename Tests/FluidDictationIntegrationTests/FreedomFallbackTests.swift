@@ -11,6 +11,43 @@ private nonisolated func ownershipTestCarbonHandler(
     return MainActor.assumeIsolated { manager.handleNativeCarbonHotKeyEvent(event) }
 }
 
+@MainActor
+final class FreedomPermissionTests: XCTestCase {
+    func testRecordingRestrictionsKeepEligibleChordsAndTransientEscape() {
+        let primary = ShortcutRecordingTarget.primaryDictation(.replace(0))
+        let chord = HotkeyShortcut(keyCode: 49, modifierFlags: [.control, .option])
+        let escape = HotkeyShortcut(keyCode: 53, modifierFlags: [])
+        XCTAssertNil(primary.recordingRestriction(for: chord, accessibilityTrusted: false))
+        XCTAssertNil(ShortcutRecordingTarget.cancel.recordingRestriction(for: escape, accessibilityTrusted: false))
+        XCTAssertNotNil(ShortcutRecordingTarget.pasteLast.recordingRestriction(for: chord, accessibilityTrusted: false))
+        XCTAssertNil(ShortcutRecordingTarget.pasteLast.recordingRestriction(for: chord, accessibilityTrusted: true))
+        for shortcut in [
+            escape,
+            HotkeyShortcut(mouseButton: 3, modifierFlags: [.command]),
+            HotkeyShortcut(keyCode: 61, modifierFlags: [], modifierKeyCodes: [61]),
+            HotkeyShortcut(keyCode: 49, modifierFlags: [.function, .control]),
+        ] {
+            XCTAssertNotNil(primary.recordingRestriction(for: shortcut, accessibilityTrusted: false))
+            XCTAssertNil(primary.recordingRestriction(for: shortcut, accessibilityTrusted: true))
+        }
+    }
+
+    func testSilentLoginMarkerOnlyAppliesToBootstrapEvent() {
+        let bootstrap = AppDelegate.silentLoginReopenEvent()
+        let manual = NSAppleEventDescriptor(
+            eventClass: AEEventClass(kCoreEventClass),
+            eventID: AEEventID(kAEReopenApplication),
+            targetDescriptor: nil,
+            returnID: AEReturnID(kAutoGenerateReturnID),
+            transactionID: AETransactionID(kAnyTransactionID)
+        )
+        XCTAssertFalse(AppDelegate.isSilentLoginReopen(manual))
+        XCTAssertTrue(AppDelegate.isSilentLoginReopen(bootstrap))
+        XCTAssertFalse(AppDelegate.isSilentLoginReopen(manual))
+        XCTAssertFalse(AppDelegate.isSilentLoginReopen(nil))
+    }
+}
+
 final class DictationTextDeliveryPolicyTests: XCTestCase {
     func testNoAccessibilityUsesClipboardInsteadOfExternalInsertion() {
         for frontmost in [false, true] {
@@ -22,6 +59,7 @@ final class DictationTextDeliveryPolicyTests: XCTestCase {
                     copyPreference: copyPreference
                 )
                 XCTAssertTrue(policy.shouldCopyToClipboard)
+                XCTAssertTrue(policy.isClipboardOnly)
                 XCTAssertFalse(policy.shouldTypeExternally)
             }
         }
@@ -36,6 +74,7 @@ final class DictationTextDeliveryPolicyTests: XCTestCase {
             aiFailed: true
         )
         XCTAssertFalse(policy.shouldCopyToClipboard)
+        XCTAssertFalse(policy.isClipboardOnly)
         XCTAssertFalse(policy.shouldTypeExternally)
     }
 
@@ -57,6 +96,7 @@ final class DictationTextDeliveryPolicyTests: XCTestCase {
         )
         XCTAssertFalse(internalEditor.shouldTypeExternally)
         XCTAssertTrue(internalEditor.shouldCopyToClipboard)
+        XCTAssertFalse(internalEditor.isClipboardOnly)
     }
 
     func testFailedAICleanupStillCopiesRawFallback() {

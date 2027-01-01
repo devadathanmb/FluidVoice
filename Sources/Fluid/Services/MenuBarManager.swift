@@ -33,6 +33,7 @@ final class MenuBarManager: NSObject, ObservableObject, NSMenuDelegate {
     }
 
     private var statusItem: NSStatusItem?
+    private var clipboardConfirmation: NSPanel?
     private var menu: NSMenu?
     private var isSetup: Bool = false
     private var hostedWindow: NSWindow?
@@ -384,6 +385,7 @@ final class MenuBarManager: NSObject, ObservableObject, NSMenuDelegate {
     }
 
     private func handleOverlayState(isRunning: Bool, asrService: ASRService) {
+        if isRunning { self.clipboardConfirmation?.orderOut(nil) }
         defer { if !isRunning { self.presentPendingPasteRecovery() } }
         self.overlayBench("handle_state isRunning=\(isRunning) overlayVisible=\(self.overlayVisible) processing=\(self.isProcessingActive) mode=\(self.currentOverlayMode.rawValue)")
 
@@ -551,7 +553,40 @@ final class MenuBarManager: NSObject, ObservableObject, NSMenuDelegate {
         DebugLogger.shared.info("PASTE_RECOVERY shown id=\(entry.id) unverified=\(entry.unverified)", source: "MenuBarManager")
     }
 
+    func showClipboardConfirmation() {
+        guard self.asrService?.isRunningOrStarting != true, let screen = NSScreen.main else { return }
+        self.clipboardConfirmation?.orderOut(nil)
+        let label = NSHostingView(rootView: Label("Copied", systemImage: "checkmark")
+            .font(.body.weight(.medium))
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(.regularMaterial, in: Capsule()))
+        let frame = screen.visibleFrame
+        let size = label.fittingSize
+        let panel = NSPanel(
+            contentRect: NSRect(x: frame.midX - size.width / 2, y: frame.minY + 80, width: size.width, height: size.height),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.ignoresMouseEvents = true
+        panel.hidesOnDeactivate = false
+        panel.level = .statusBar
+        panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .ignoresCycle]
+        panel.contentView = label
+        self.clipboardConfirmation = panel
+        panel.orderFrontRegardless()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self, weak panel] in
+            guard let self, let panel, self.clipboardConfirmation === panel else { return }
+            panel.orderOut(nil)
+            self.clipboardConfirmation = nil
+        }
+    }
+
     func showRecordingOverlayImmediately() {
+        self.clipboardConfirmation?.orderOut(nil)
         DebugLogger.shared.info("recording_overlay_requested", source: "HotkeyTrace")
         AutomaticDictionaryCorrectionTracker.shared.cancel()
 
